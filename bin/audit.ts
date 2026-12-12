@@ -4,7 +4,15 @@ import { homedir } from "node:os";
 import type { AgentId } from "../src/domain/load-rules";
 import type { OwnedBlock } from "../src/domain/block-ownership";
 import { LOAD_MAP_AGENTS } from "../src/application/load-map";
-import { buildAudit, type AuditEntry, type AuditAgent, type AuditFinding, type AuditResult } from "../src/application/audit";
+import {
+  attachGentleAiUpdateAudit,
+  buildAudit,
+  type AuditEntry,
+  type AuditAgent,
+  type AuditFinding,
+  type AuditResult,
+} from "../src/application/audit";
+import { buildGentleAiUpdateAudit, type GentleAiUpdateAudit } from "../src/application/gentle-ai-update-audit";
 import {
   MAX_ADVISE_DUPLICATES,
   runAuditAdvice,
@@ -22,7 +30,6 @@ import type { DuplicateGroup, SectionDuplicate } from "../src/domain/duplicates"
 import { BYTES_PER_TOKEN, estimateTokens } from "../src/domain/token-cost";
 import { createNodeLoadMapFs } from "../src/adapters/node-load-map-fs";
 import { resolveRuntimePaths } from "./runtime";
-
 const AUDIT_USAGE = "gentlesmith audit [--agent <id>] [--json] [--advise [--engine <id>] [--model <m>] [--timeout <seconds>]]";
 
 export async function runAudit(args = process.argv.slice(3)): Promise<void> {
@@ -71,7 +78,6 @@ export async function runAudit(args = process.argv.slice(3)): Promise<void> {
       fail(`Unknown option: ${arg}. Usage: ${AUDIT_USAGE}`);
     }
   }
-
   if (!advise && hasAdviseOnlyFlag) {
     fail("Options --engine, --model, and --timeout require --advise.");
   }
@@ -93,12 +99,21 @@ export async function runAudit(args = process.argv.slice(3)): Promise<void> {
     timeoutMs = seconds * 1000;
   }
 
-  const home = homedir();
-  const result = buildAudit(
+  const home = process.env.HOME ?? homedir();
+  const baseResult = buildAudit(
     { home, cwd: process.cwd(), env: process.env, platform: process.platform },
     createNodeLoadMapFs(),
     { agents },
   );
+  const runtimePaths = resolveRuntimePaths();
+  const gentleAiUpdate = await buildGentleAiUpdateAudit({
+    home,
+    runtimePaths,
+    pathEnv: process.env.PATH ?? "",
+    cwd: process.cwd(),
+    agents,
+  });
+  const result = attachGentleAiUpdateAudit(baseResult, gentleAiUpdate);
 
   if (!advise) {
     console.log(json ? JSON.stringify(result, null, 2) : renderAudit(result));
@@ -106,10 +121,9 @@ export async function runAudit(args = process.argv.slice(3)): Promise<void> {
   }
 
   try {
-    const paths = resolveRuntimePaths();
     let profile;
     try {
-      profile = await loadEngineProfile(paths.engineProfileFile);
+      profile = await loadEngineProfile(runtimePaths.engineProfileFile);
     } catch (error) {
       if (!explicitEngine || !explicitModel) throw error;
     }
@@ -154,7 +168,56 @@ export function renderAudit(result: AuditResult): string {
     lines.push("", "across agents (copies in different files; each agent pays only for its own)");
     lines.push(...renderDuplicates(across, "  "));
   }
+  if (result.gentleAiUpdate) {
+    lines.push("", ...renderGentleAiUpdate(result.gentleAiUpdate));
+  }
   return lines.join("\n");
+}
+
+function renderGentleAiUpdate(update: GentleAiUpdateAudit): string[] {
+  const lines = [`gentle-ai update audit (read-only) — status: ${update.status}`];
+  const binaryLabel = update.binary.version ? `${update.binary.version} (${update.binary.status})` : update.binary.status;
+  const stateLabel = update.state.status === "ok"
+    ? `${update.state.installedBinaryVersion ?? "unknown"}${update.state.lastSyncedAt ? ` · synced ${update.state.lastSyncedAt}` : ""}${update.state.persona ? ` · persona ${update.state.persona}` : ""}`
+    : `${update.state.status} (${update.state.path})`;
+  lines.push(`  binary: ${binaryLabel} · state: ${stateLabel}`);
+  if (update.state.managedAssetDigest) {
+    lines.push(`  asset digest: ${update.state.managedAssetDigest}`);
+  }
+  if (update.recentTransition) {
+    const t = update.recentTransition;
+    const arrow = t.fromVersion && t.toVersion ? `${t.fromVersion} → ${t.toVersion}` : t.fromVersion ?? t.toVersion ?? "unknown";
+    const files = t.fileCount !== undefined ? `, ${t.fileCount} files` : "";
+    lines.push(`  recent transition: ${arrow} (${t.source} backup ${t.backupId} at ${t.createdAt}${files})`);
+  }
+  if (update.lastSyncBackup) {
+    const b = update.lastSyncBackup;
+    const files = b.fileCount !== undefined ? ` (${b.fileCount} files)` : "";
+    lines.push(`  last sync backup: ${b.backupId} at ${b.createdAt}${files}`);
+  }
+  if (update.baseline) {
+    const base = update.baseline;
+    if (base.status === "compared") {
+      const digestState = base.digestChanged === undefined ? "digest n/a" : base.digestChanged ? "digest changed" : "digest unchanged";
+      lines.push(`  baseline: compared (${digestState}) — ${base.path}`);
+    } else {
+      lines.push(`  baseline: corrupt — ${base.path}`);
+    }
+  }
+  for (const note of update.notes) {
+    lines.push(`  note: ${note}`);
+  }
+  if (update.targets.length > 0) {
+    lines.push("  targets:");
+    for (const target of update.targets) {
+      const changeLabel = target.fileChangeBasis === "none"
+        ? "file change unknown"
+        : `${target.fileChange} (${target.fileChangeBasis})`;
+      const reason = target.writeBlockedReason ? ` — ${target.writeBlockedReason}` : "";
+      lines.push(`    ${target.name.padEnd(12)} ${target.syncState.padEnd(9)} ${target.writeStatus.padEnd(11)} ${changeLabel}  ${target.destination}${reason}`);
+    }
+  }
+  return lines;
 }
 
 function renderCost(cost: AuditAgent["cost"]): string[] {

@@ -236,26 +236,27 @@ Advanced:
 
 ## Audit
 
-`gentlesmith audit` shows where each agent's harness stands (Claude Code, Codex and OpenCode). It writes nothing.
+`gentlesmith audit` shows where each agent's harness stands (Claude Code, Codex, OpenCode and Antigravity). It writes nothing.
 
 | Section | What it reports |
 |---|---|
-| Load map | Every file each agent loads, from where and in what order: user and project scopes, imports, rules, skills and subagents (name and description at session start, body on use), settings and MCP configs. Absent and skipped locations carry their reason; files cut by Codex's combined 32 KiB cap show how many bytes were kept. |
+| Load map | Every file each agent loads, from where and in what order: user and project scopes, imports, rules, skills, plugins and subagents (name and description at session start, body on use), settings and MCP configs. Absent and skipped locations carry their reason; files cut by Codex's combined 32 KiB cap show how many bytes were kept. |
 | Ownership | Each loaded instructions or rule file split into blocks by owner: `gentlesmith`, `gentle-ai`, `synaptic`, `user` (unmarked text) or `unknown` (unrecognized or broken markers). |
 | Cost | Estimated tokens at session start and on use, per file and per owner, at about 3.5 bytes per token. Current Claude models produce more tokens per byte, so the estimate runs low there. MCP tool schemas are not measured. |
-| Security | Secrets with line numbers, broad permissions, hook commands, MCP commands and environment, and configs that cannot be parsed. Each finding cites the documentation it is based on. |
+| Security | Secrets with line numbers, broad permissions, hook commands, MCP commands and environment, Antigravity unexpanded `@./` imports or partial host-client symlinks, and configs that cannot be parsed. Each finding cites the documentation it is based on. |
 | Duplicates | Identical sections, MCP servers defined twice, and skills sharing a name, description or explicit trigger phrase. Within one agent the copies are paid twice; across agents they are informational. |
+| `gentle-ai` updates | When `gentle-ai` is present: binary vs `state.json` version and `managed_asset_digest`, recent upgrade/sync backup transitions, single-agent sync skew warnings, optional read-only baseline SHA-256 comparison, and per-target write readiness (`write-ready`, `blocked`, or `review-only`) alongside whether each file changed since the last sync. |
 
 ```bash
 gentlesmith audit                       # every agent, human-readable
-gentlesmith audit --agent codex         # one agent: claude-code, codex or opencode
-gentlesmith audit --json                # schema gentlesmith.audit/v1: agents, entries, findings, duplicates, tokenEstimate
+gentlesmith audit --agent antigravity   # one agent: claude-code, codex, opencode or antigravity
+gentlesmith audit --json                # schema gentlesmith.audit/v1: agents, entries, findings, duplicates, tokenEstimate, gentleAiUpdate?
 gentlesmith audit --advise              # route each agent to its own read-only engine (or override) and merge up to 5 ranked actions
 gentlesmith audit --advise --engine claude --model <model> --timeout 120
 gentlesmith audit --advise --json       # audit JSON plus one added advice field
 ```
 
-`--advise` splits the redacted audit evidence (never raw files) into one request per agent (findings and same-agent duplicates) plus one for across-agent duplicates, caps duplicate groups at 30 per request by repeated tokens, and runs calls concurrently. Each agent uses its saved override when configured, else its own CLI (`claude-code` → `claude`, `codex` → `codex`, `opencode` → `opencode`, with OpenCode running with every tool denied) using the saved profile's model when it matches that engine or the CLI default; across-agent duplicates and missing CLIs fall back to the default engine (explicit flags > saved profile > first available of `codex`, `claude`, `gemini`). An explicit `--engine` sends everything to that engine; `--model` without `--engine` applies only to the default engine. Requests landing on the same engine and model merge into one call, and empty requests are skipped. Valid actions across all calls (citing only ids sent in that call; `F<n>` and `D<n>` are 1-based indices into `findings` and `duplicates` in `--json`) are deterministically ranked together and cut to at most 5, each showing which engine proposed it, writing nothing and applying nothing. It discloses every engine called, its model (`CLI default` when none was passed), any fallback, failure, or unsent request, and the redaction counts, and adds a fixed note whenever a cited duplicate includes text owned by `gentle-ai`. Passing `--engine`, `--model` or `--timeout` without `--advise` exits 1.
+`--advise` splits the redacted audit evidence (never raw files) into one request per agent (findings and same-agent duplicates) plus one for across-agent duplicates, caps duplicate groups at 30 per request by repeated tokens, and runs calls concurrently. Each agent uses its saved override when configured, else its own CLI (`claude-code` → `claude`, `codex` → `codex`, `opencode` → `opencode` with every tool denied, `antigravity` → `gemini`) using the saved profile's model when it matches that engine or the CLI default; across-agent duplicates and missing CLIs fall back to the default engine (explicit flags > saved profile > first available of `codex`, `claude`, `gemini`). An explicit `--engine` sends everything to that engine; `--model` without `--engine` applies only to the default engine. Requests landing on the same engine and model merge into one call, and empty requests are skipped. Valid actions across all calls (citing only ids sent in that call; `F<n>` and `D<n>` are 1-based indices into `findings` and `duplicates` in `--json`) are deterministically ranked together and cut to at most 5, each showing which engine proposed it, writing nothing and applying nothing. It discloses every engine called, its model (`CLI default` when none was passed), any fallback, failure, or unsent request, and the redaction counts, and adds a fixed note whenever a cited duplicate includes text owned by `gentle-ai`. Passing `--engine`, `--model` or `--timeout` without `--advise` exits 1.
 
 Unknown options and agents exit 1. A config that cannot be parsed is reported as a finding; the audit still exits 0.
 

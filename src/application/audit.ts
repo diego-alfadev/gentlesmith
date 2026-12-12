@@ -1,11 +1,16 @@
+import { join } from "node:path";
 import { attributeBlocks, BLOCK_OWNERS, loadedBytesByOwner, type BlockOwner, type OwnedBlock } from "../domain/block-ownership";
-import type { AgentId, LoadContext, LoadMapAgent, LoadMapEntry, LoadMapFs } from "../domain/load-rules";
+import { extractImports, type AgentId, type LoadContext, type LoadMapAgent, type LoadMapEntry, type LoadMapFs } from "../domain/load-rules";
 import {
+  ANTIGRAVITY_DOCS,
+  antigravityMcpFindings,
+  antigravitySettingsFindings,
   claudeMcpFindings,
   claudeSettingsFindings,
   codexConfigFindings,
   findSecrets,
   opencodeConfigFindings,
+  redactForDisplay,
   SECURITY_SEVERITIES,
   type SecurityFinding,
   type SecuritySeverity,
@@ -69,7 +74,7 @@ export function buildAudit(context: LoadContext, fs: AuditFs, options: { agents?
   });
   const claudeRoot = map.agents.find((agent) => agent.id === "claude-code")?.projectRoot;
   const projectKeys = claudeRoot ? [claudeRoot, context.cwd] : [context.cwd];
-  const findings = collectFindings(map.entries, fs, context, projectKeys);
+  const findings = collectFindings(map.agents, map.entries, fs, context, projectKeys);
   const duplicates = findDuplicates(duplicateSources(entries, fs, projectKeys), { homeDir: context.home });
   const agents = map.agents.map((agent) => {
     const ownership = Object.fromEntries(BLOCK_OWNERS.map((owner) => [owner, 0])) as Record<BlockOwner, number>;
@@ -101,12 +106,12 @@ function redactPathSecrets(result: AuditResult): AuditResult {
       reason: hideOptional(entry.reason),
       ...(entry.blocks ? { blocks: entry.blocks.map((block) => ({ ...block, id: hideOptional(block.id) })) } : {}),
     })),
-    findings: result.findings.map((finding) => ({ ...finding, path: hide(finding.path) })),
+    findings: result.findings.map((finding) => ({ ...finding, path: hide(finding.path), message: hide(finding.message) })),
     duplicates: result.duplicates.map((group) => ({ ...group, occurrences: group.occurrences.map((item) => ({ ...item, path: hide(item.path) })) }) as DuplicateGroup),
   };
 }
 
-function collectFindings(entries: LoadMapEntry[], fs: AuditFs, context: LoadContext, projectKeys: string[]): AuditFinding[] {
+function collectFindings(agents: LoadMapAgent[], entries: LoadMapEntry[], fs: AuditFs, context: LoadContext, projectKeys: string[]): AuditFinding[] {
   const findings: AuditFinding[] = [];
   const seen = new Set<string>();
   for (const entry of entries) {
@@ -119,6 +124,9 @@ function collectFindings(entries: LoadMapEntry[], fs: AuditFs, context: LoadCont
     const add = (items: SecurityFinding[]) => findings.push(...items.map((item) => ({ ...item, agent: entry.agent, path: entry.path })));
     const sectionsOnly = MCP_SECTIONS_ONLY.has(entry.ruleId);
     if (!sectionsOnly) add(findSecrets(text));
+    if (entry.agent === "antigravity" && entry.ruleId === "antigravity-global-fallback") {
+      add(antigravityGeminiMdFindings(text, context.home));
+    }
     if ((entry.artifactKind !== "settings" && entry.artifactKind !== "mcp") || STRUCTURE_SKIPPED.has(entry.ruleId)) continue;
     let config: unknown;
     try {
@@ -128,6 +136,9 @@ function collectFindings(entries: LoadMapEntry[], fs: AuditFs, context: LoadCont
       continue;
     }
     add(structuralFindings(entry, config, text, context, { scanValues: sectionsOnly, projectKeys }));
+  }
+  if (agents.some((agent) => agent.id === "antigravity")) {
+    findings.push(...antigravityHostSymlinkGapFindings(fs, context));
   }
   return findings;
 }
@@ -159,11 +170,13 @@ function duplicateSources(entries: AuditEntry[], fs: AuditFs, projectKeys: strin
   return { sections, skills, mcpServers };
 }
 
-// Claude Code keeps MCP servers in ~/.claude.json and .mcp.json (mcp entries) and never in
-// settings.json; Codex and OpenCode define them inside their main config (settings entries).
+// Claude Code and Antigravity keep MCP servers in dedicated MCP files (mcp entries) and never
+// in settings files; Codex and OpenCode define them inside their main config (settings entries).
 function hasMcpServers(entry: LoadMapEntry): boolean {
   if (STRUCTURE_SKIPPED.has(entry.ruleId)) return false;
-  return entry.agent === "claude-code" ? entry.artifactKind === "mcp" : entry.artifactKind === "mcp" || entry.artifactKind === "settings";
+  return entry.agent === "claude-code" || entry.agent === "antigravity"
+    ? entry.artifactKind === "mcp"
+    : entry.artifactKind === "mcp" || entry.artifactKind === "settings";
 }
 
 function mcpSources(entry: LoadMapEntry, located: { agent: AgentId; path: string; identity: string }, fs: AuditFs, projectKeys: string[]): McpSource[] {
@@ -202,11 +215,91 @@ function structuralFindings(entry: LoadMapEntry, config: unknown, text: string, 
       return codexConfigFindings(config, text, { homeDir: context.home });
     case "opencode":
       return opencodeConfigFindings(config, text, { homeDir: context.home });
+    case "antigravity":
+      return entry.artifactKind === "mcp"
+        ? antigravityMcpFindings(config, text, { homeDir: context.home })
+        : antigravitySettingsFindings(config, text, { homeDir: context.home });
     default: {
       const unhandled: never = agent;
       throw new Error(`no security rules for agent ${String(unhandled)}`);
     }
   }
+}
+
+function antigravityGeminiMdFindings(text: string, homeDir: string): SecurityFinding[] {
+  const relativeImports = extractImports(text).filter((target) => target.startsWith("./"));
+  if (relativeImports.length === 0) return [];
+  const preview = relativeImports.slice(0, 3).map((item) => `@${item}`).join(", ") + (relativeImports.length > 3 ? ", …" : "");
+  const line = firstRelativeImportLine(text, relativeImports[0]);
+  return [{
+    severity: "warning",
+    category: "config",
+    code: "antigravity-unexpanded-gemini-imports",
+    line,
+    message: `contains ${relativeImports.length} Gemini CLI @./ import${relativeImports.length === 1 ? "" : "s"} (${redactForDisplay(preview, homeDir)}); Antigravity does not expand @./ imports (use @[label](path) or ~/.gemini/config/rules/*.md)`,
+    basis: ANTIGRAVITY_DOCS,
+  }];
+}
+
+function firstRelativeImportLine(text: string, firstTarget: string): number | undefined {
+  let fence: string | null = null;
+  const lines = text.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (marker) {
+      if (!fence) fence = marker[1][0];
+      else if (marker[1][0] === fence) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    if (line.includes(`@${firstTarget}`)) return index + 1;
+  }
+  return undefined;
+}
+
+const ANTIGRAVITY_EXPECTED_GLOBAL_DIRS = ["rules", "agents", "plugins"] as const;
+const ANTIGRAVITY_LINK_SENTINELS = ["skills", "mcp_config.json"] as const;
+
+function antigravityHostSymlinkGapFindings(fs: AuditFs, context: LoadContext): AuditFinding[] {
+  const geminiConfigDir = join(context.home, ".gemini", "config");
+  const geminiConfigStat = fs.stat(geminiConfigDir);
+  if (!geminiConfigStat || geminiConfigStat.kind !== "dir") return [];
+  const geminiConfigReal = geminiConfigStat.realPath;
+  const existingGlobalDirs = ANTIGRAVITY_EXPECTED_GLOBAL_DIRS.filter((name) => fs.stat(join(geminiConfigDir, name))?.kind === "dir");
+  if (existingGlobalDirs.length === 0) return [];
+
+  const providersRoot = join(context.home, ".t3", "userdata", "providers", "antigravity");
+  if (fs.stat(providersRoot)?.kind !== "dir") return [];
+
+  const findings: AuditFinding[] = [];
+  for (const providerId of fs.listDir(providersRoot)) {
+    const providerConfigDir = join(providersRoot, providerId, "config");
+    const providerStat = fs.stat(providerConfigDir);
+    if (!providerStat || providerStat.kind !== "dir" || providerStat.realPath === geminiConfigReal) continue;
+
+    const linksIntoGeminiConfig = ANTIGRAVITY_LINK_SENTINELS.some((name) => {
+      const candidateStat = fs.stat(join(providerConfigDir, name));
+      if (!candidateStat) return false;
+      const targetReal = fs.stat(join(geminiConfigDir, name))?.realPath ?? join(geminiConfigReal, name);
+      return candidateStat.realPath === targetReal || candidateStat.realPath.startsWith(`${geminiConfigReal}/`);
+    });
+    if (!linksIntoGeminiConfig) continue;
+
+    const missing = existingGlobalDirs.filter((name) => fs.stat(join(providerConfigDir, name)) === null);
+    if (missing.length === 0) continue;
+
+    findings.push({
+      agent: "antigravity",
+      path: providerConfigDir,
+      severity: "warning",
+      category: "config",
+      code: "antigravity-host-symlink-gap",
+      message: `host-client provider config links into ~/.gemini/config/ but omits ${missing.join(", ")} (present in ~/.gemini/config/); Antigravity skips omitted directories`,
+      basis: ANTIGRAVITY_DOCS,
+    });
+  }
+  return findings;
 }
 
 function metadataBytes(entry: LoadMapEntry, fs: AuditFs): number {

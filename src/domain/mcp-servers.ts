@@ -50,6 +50,23 @@ export function mcpServerDefinitions(agent: AgentId, config: unknown, projectKey
         }];
       });
     }
+    case "antigravity":
+      return Object.entries(isRecord(config.mcpServers) ? config.mcpServers : {}).flatMap(([name, server]) => {
+        if (!isRecord(server) || server.disabled === true || server.enabled === false) return [];
+        const url = typeof server.serverUrl === "string"
+          ? server.serverUrl
+          : typeof server.url === "string"
+            ? server.url
+            : undefined;
+        return [{
+          name,
+          local: false,
+          command: typeof server.command === "string" ? [server.command, ...stringList(server.args)] : undefined,
+          url,
+          env: isRecord(server.env) ? server.env : {},
+          headers: isRecord(server.headers) ? server.headers : {},
+        }];
+      });
     default: {
       const unhandled: never = agent;
       throw new Error(`no MCP layout for agent ${String(unhandled)}`);

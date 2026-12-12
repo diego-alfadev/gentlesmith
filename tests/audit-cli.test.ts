@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readdir, realpath } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -56,7 +56,7 @@ test("audit --json prints the audit with blocks and ownership and writes nothing
   expect(result.exitCode).toBe(0);
   const map = JSON.parse(result.stdout.toString());
   expect(map.schema).toBe("gentlesmith.audit/v1");
-  expect(map.agents.map((agent: { id: string }) => agent.id)).toEqual(["claude-code", "codex", "opencode"]);
+  expect(map.agents.map((agent: { id: string }) => agent.id)).toEqual(["claude-code", "codex", "opencode", "antigravity"]);
   const claudeUser = map.entries.find((entry: { path: string; agent: string }) => entry.agent === "claude-code" && entry.path === join(state.home, ".claude", "CLAUDE.md"));
   expect(claudeUser).toMatchObject({ status: "loaded", artifactKind: "instructions", scope: "user", present: true });
   expect(Object.keys(claudeUser).sort()).toEqual(expect.arrayContaining(["agent", "artifactKind", "scope", "path", "present", "order", "loadTiming", "status", "source"]));
@@ -862,4 +862,56 @@ test("audit --advise strips OSC hyperlinks and ANSI-split secrets, sanitizes Ope
   expect(badEnv.stderr.toString()).not.toContain(envSecret);
   expect(badEnv.stderr.toString()).toContain("OPENCODE_CONFIG_CONTENT");
   expect(await Bun.file(ocOnlyStubs.callCounts.opencode).exists()).toBe(false);
+});
+
+test("audit --agent antigravity reports rules, plugin MCPs, structural warnings, redacts secrets, and writes nothing", async () => {
+  const state = await fixture();
+  const geminiConfig = join(state.home, ".gemini", "config");
+  await mkdir(join(geminiConfig, "rules"), { recursive: true });
+  await mkdir(join(geminiConfig, "agents"), { recursive: true });
+  await mkdir(join(geminiConfig, "skills", "sdd"), { recursive: true });
+  await mkdir(join(geminiConfig, "plugins", "gentle-ai-engram"), { recursive: true });
+  await mkdir(join(geminiConfig, "plugins", "disabled-plugin"), { recursive: true });
+
+  await Bun.write(join(geminiConfig, "rules", "01-always.md"), "---\ntrigger: always_on\n---\nAlways on rule.\n");
+  await Bun.write(join(geminiConfig, "rules", "02-model.md"), "---\ntrigger: model_decision\n---\nModel decision rule.\n");
+  await Bun.write(join(geminiConfig, "agents", "judge.md"), "---\nname: judge\ndescription: Reviews code.\n---\nBody.\n");
+  await Bun.write(join(geminiConfig, "skills", "sdd", "SKILL.md"), "---\nname: sdd\ndescription: Spec driven dev.\n---\nBody.\n");
+  await Bun.write(join(geminiConfig, "mcp_config.json"), JSON.stringify({
+    mcpServers: { context7: { serverUrl: "https://mcp.context7.com/mcp", headers: { Authorization: `Bearer ${LEAK}` } } },
+  }, null, 2));
+  await Bun.write(join(geminiConfig, "plugins", "gentle-ai-engram", "plugin.json"), JSON.stringify({ name: "gentle-ai-engram" }));
+  await Bun.write(join(geminiConfig, "plugins", "gentle-ai-engram", "mcp_config.json"), JSON.stringify({
+    mcpServers: { engram: { command: "engram", args: ["mcp"] } },
+  }, null, 2));
+  await Bun.write(join(geminiConfig, "plugins", "disabled-plugin", "plugin.json"), JSON.stringify({ name: "disabled-plugin", disabled: true }));
+  await Bun.write(join(geminiConfig, "plugins", "disabled-plugin", "mcp_config.json"), JSON.stringify({
+    mcpServers: { hidden: { command: "hidden" } },
+  }, null, 2));
+  await Bun.write(join(state.home, ".gemini", "GEMINI.md"), `@./gentle-ai/01-engram_${LEAK}.md\n`);
+
+  const providerConfig = join(state.home, ".t3", "userdata", "providers", "antigravity", `prov_${LEAK}`, "config");
+  await mkdir(providerConfig, { recursive: true });
+  await symlink(join(geminiConfig, "skills"), join(providerConfig, "skills"));
+
+  const before = await snapshot(state.root);
+  const jsonRun = cli(state, ["--agent", "antigravity", "--json"]);
+  const humanRun = cli(state, ["--agent", "antigravity"]);
+  expect(jsonRun.stderr.toString()).toBe("");
+  expect(jsonRun.exitCode).toBe(0);
+  expect(humanRun.exitCode).toBe(0);
+  for (const run of [jsonRun, humanRun]) expect(run.stdout.toString() + run.stderr.toString()).not.toContain(LEAK);
+
+  const audit = JSON.parse(jsonRun.stdout.toString());
+  expect(audit.schema).toBe("gentlesmith.audit/v1");
+  expect(audit.agents.map((agent: { id: string }) => agent.id)).toEqual(["antigravity"]);
+  expect(audit.findings).toEqual(expect.arrayContaining([
+    expect.objectContaining({ agent: "antigravity", code: "antigravity-unexpanded-gemini-imports", severity: "warning" }),
+    expect.objectContaining({ agent: "antigravity", code: "antigravity-host-symlink-gap", severity: "warning" }),
+    expect.objectContaining({ agent: "antigravity", code: "mcp-server", message: expect.stringContaining('"engram"') }),
+    expect.objectContaining({ agent: "antigravity", code: "mcp-server", message: expect.stringContaining('"context7"') }),
+  ]));
+  expect(audit.findings.some((item: { message: string }) => item.message.includes('"hidden"'))).toBe(false);
+  expect(humanRun.stdout.toString()).toContain("antigravity (Antigravity)");
+  expect(await snapshot(state.root)).toEqual(before);
 });

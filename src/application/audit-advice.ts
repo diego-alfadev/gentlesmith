@@ -22,6 +22,7 @@ export const AGENT_OWN_ENGINE: Record<AgentId, EngineId> = {
   "claude-code": "claude",
   codex: "codex",
   opencode: "opencode",
+  antigravity: "gemini",
 };
 export const CLI_DEFAULT_MODEL_LABEL = "CLI default";
 export const GENTLE_AI_MANAGED_NOTE = "Note: this text is managed by gentle-ai and must not be edited by hand.";

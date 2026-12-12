@@ -299,6 +299,7 @@ describe("engine per-agent overrides CLI", () => {
         "  claude-code  claude    claude-sonnet-4-6    quality",
         "  codex        codex     gpt-5.4-mini         balanced    (default)",
         "  opencode     opencode  opencode/big-pickle  economical",
+        "  antigravity  codex     gpt-5.4-mini         balanced    (default)",
         "",
       ].join("\n"));
 

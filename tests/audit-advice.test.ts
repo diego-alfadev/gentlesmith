@@ -770,3 +770,51 @@ test("runAuditAdvice calls no engine when there is no evidence and handles no-de
     getEngine: engineRegistry({ opencode }),
   })).rejects.toThrow(/codex, claude, gemini/i);
 });
+
+test("runAuditAdvice keeps deterministic call-order ranking across reversed async latencies and deduplicates repeated basis tokens", async () => {
+  const audit = makeAudit({
+    agents: [makeAgent("claude-code"), makeAgent("codex")],
+    findings: [
+      makeFinding({ agent: "claude-code", severity: "warning", code: "c-warn" }),
+      makeFinding({ agent: "codex", severity: "warning", code: "x-warn" }),
+      makeFinding({ agent: "codex", severity: "info", code: "x-info" }),
+    ],
+    duplicates: [
+      makeSectionDuplicate({ agents: ["codex"], heading: "Big dup", repeatedTokens: 600 }),
+      makeSectionDuplicate({ agents: ["codex"], heading: "Small dup", repeatedTokens: 200 }),
+    ],
+  });
+
+  const claude = fakeEngine("claude", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    return {
+      content: JSON.stringify({
+        actions: [{ title: "Claude warning", do: "Fix claude", why: "Warn", basis: ["F1"] }],
+      }),
+    };
+  });
+  const codex = fakeEngine("codex", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return {
+      content: JSON.stringify({
+        actions: [
+          { title: "Info plus big dup", do: "Trim big dup", why: "Info", basis: ["F3", "D1"] },
+          { title: "Small dup repeated twice", do: "Trim small dup", why: "Dup", basis: ["D2", "D2"] },
+          { title: "Codex warning", do: "Fix codex", why: "Warn", basis: ["F2"] },
+        ],
+      }),
+    };
+  });
+
+  const { advice } = await runAuditAdvice(audit, {
+    getEngine: engineRegistry({ claude, codex }),
+  });
+
+  expect(advice.actions.map((action) => [action.engine, action.title])).toEqual([
+    ["claude", "Claude warning"],
+    ["codex", "Codex warning"],
+    ["codex", "Info plus big dup"],
+    ["codex", "Small dup repeated twice"],
+  ]);
+  expect(advice.actions[3].basis).toEqual(["D2"]);
+});

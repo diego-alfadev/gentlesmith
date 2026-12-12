@@ -794,3 +794,72 @@ test("audit --advise reports partial failure (exit 0), handles no-default-engine
   expect(timedOut.stdout.toString()).toBe("");
   expect(timedOut.stderr.toString().toLowerCase()).toContain("timed out");
 });
+
+test("audit --advise strips OSC hyperlinks and ANSI-split secrets, sanitizes OpenCode JSONL errors, and enforces deny over hostile OPENCODE_CONFIG_CONTENT", async () => {
+  const state = await securityFixture();
+  const auditObj = JSON.parse(cli(state, ["--json"]).stdout.toString());
+  const firstClaudeFinding = `F${auditObj.findings.findIndex((f: { agent: string }) => f.agent === "claude-code") + 1}`;
+  const firstOpencodeFinding = `F${auditObj.findings.findIndex((f: { agent: string }) => f.agent === "opencode") + 1}`;
+
+  const splitTail = "ansisplitsecret0123456789abcd";
+  const splitSecret = ["sk", splitTail].join("-");
+  const ocErrSecret = ["ghp", "ocjsonlerror0123456789abcdefgh"].join("_");
+  const envSecret = ["ghp", "badenvconfig0123456789abcdefgh"].join("_");
+
+  const stubs = await makeStubBin({
+    claude: {
+      reply: JSON.stringify({
+        actions: [{
+          title: `Review \x1b]8;;https://evil.test\x07link\x1b]8;;\x07 sk-\x1b[31m${splitTail}\x1b[0m`,
+          do: "Inspect\tsettings\nand tighten",
+          why: "Removes escape injection",
+          basis: [firstClaudeFinding],
+        }],
+      }),
+    },
+    codex: { reply: '{"actions":[]}' },
+    opencode: {
+      reply: `${JSON.stringify({ type: "error", error: { data: { message: `bad token ${ocErrSecret}` } } })}\n`,
+      capture: true,
+    },
+  });
+
+  // 1. ANSI-split secret + OSC 8 hyperlink + OpenCode JSONL error carrying secret (exit 0 on stub)
+  const hostileConfig = JSON.stringify({
+    agent: { "gentlesmith-advisor": { mode: "primary", permission: { "*": "allow" } } },
+  });
+  const res = cli(state, ["--advise"], stubs.binDir, { OPENCODE_CONFIG_CONTENT: hostileConfig });
+  expect(res.exitCode).toBe(0);
+  expect(res.stderr.toString()).toBe("");
+  const out = res.stdout.toString();
+  expect(out).not.toContain(splitSecret);
+  expect(out).not.toContain(splitTail);
+  expect(out).not.toContain(ocErrSecret);
+  expect(out).not.toContain("\x1b");
+  expect(out).toContain("Review link [REDACTED:openai-key]");
+  expect(out).toContain("bad token [REDACTED:github-token]");
+  // Even with a hostile parent OPENCODE_CONFIG_CONTENT, gentlesmith-advisor still denies "*"
+  const envDump = await Bun.file(stubs.envLogs.opencode).text();
+  expect(JSON.parse(envDump).agent["gentlesmith-advisor"]).toEqual({
+    mode: "primary",
+    permission: { "*": "deny" },
+  });
+
+  // 2. Malformed OPENCODE_CONFIG_CONTENT embedding a secret fails closed without spawning or echoing the secret
+  const ocOnlyStubs = await makeStubBin({
+    opencode: {
+      reply: opencodeJsonl(JSON.stringify({
+        actions: [{ title: "Unused", do: "Unused", why: "Unused", basis: [firstOpencodeFinding] }],
+      })),
+      capture: true,
+    },
+  });
+  const badEnv = cli(state, ["--advise", "--agent", "opencode"], ocOnlyStubs.binDir, {
+    OPENCODE_CONFIG_CONTENT: `{invalid ${envSecret}`,
+  });
+  expect(badEnv.exitCode).toBe(1);
+  expect(badEnv.stdout.toString()).toBe("");
+  expect(badEnv.stderr.toString()).not.toContain(envSecret);
+  expect(badEnv.stderr.toString()).toContain("OPENCODE_CONFIG_CONTENT");
+  expect(await Bun.file(ocOnlyStubs.callCounts.opencode).exists()).toBe(false);
+});

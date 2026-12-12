@@ -5,8 +5,11 @@ import {
   listInstalledTargets, listTargetTemplates, resolveUserPath,
   type NamedTarget, type RuntimePaths, type TargetSpec,
 } from "../../bin/runtime";
-import { parseGentleAiState, type GentleAiVersionObservation } from "../adapters/local-manager-ownership-evidence";
-import { blockingInstalledAgents, fileScopedGentleAiVersion, type FileScopedGentleAiVersion } from "../domain/gentle-ai-compatibility";
+import {
+  checkGentleAiWriteBlocker,
+  type GentleAiVersionObservation,
+} from "../adapters/local-manager-ownership-evidence";
+import type { FileScopedGentleAiVersion, GentleAiCarrierContract } from "../domain/gentle-ai-compatibility";
 import { inspectManagedRegionBytes } from "../domain/managed-regions";
 import { AdoptionRefusal, checkAdoptionTarget, describeUnmanagedSegments, planAdoptionSpan, planLegacyRegionAdoption } from "./adopt-existing";
 import { observeDeploymentStatus, type TargetStatus } from "./deployment-status";
@@ -17,7 +20,15 @@ export type GuideCase =
   | "managed-in-sync" | "managed-drifted" | "refused";
 export interface GuideNext { command: string | null; writes: string }
 /** `later` names work the next command deliberately leaves for a separate step. */
-export interface GuideCheckEntry { target: string; path: string | null; case: GuideCase; reason: string; next: GuideNext; later?: string }
+export interface GuideCheckEntry {
+  target: string;
+  path: string | null;
+  case: GuideCase;
+  reason: string;
+  writeBlockedReason?: string;
+  next: GuideNext;
+  later?: string;
+}
 export interface GuideCheckReport { schema: typeof GUIDE_CHECK_SCHEMA; targets: GuideCheckEntry[] }
 
 export interface GuideCheckDependencies {
@@ -25,6 +36,8 @@ export interface GuideCheckDependencies {
   observeGentleAi: () => Promise<GentleAiVersionObservation>;
   supportedGentleAiVersions: readonly string[];
   fileScopedGentleAiVersions?: readonly FileScopedGentleAiVersion[];
+  fileScopedGentleAiContracts?: readonly GentleAiCarrierContract[];
+  allow5xContract?: boolean;
 }
 
 /** A registered target whose bound Profile v1 manifest renders its Gentlesmith region is managed, not
@@ -139,8 +152,17 @@ async function checkTarget(target: NamedTarget, installed: boolean, context: Con
     const status = installed && registrationCommand === undefined ? await context.status(name) : undefined;
     const managed = managedSyncState(status);
     if (managed === "in-sync") {
-      return entry("managed-in-sync", "The Gentlesmith region matches the bound Profile v1 manifest.",
-        { command: "gentlesmith status", writes: "nothing" });
+      const gentleAi = await context.gentleAiRefusal(path, link?.resolved ?? path);
+      return {
+        ...entry(
+          "managed-in-sync",
+          gentleAi
+            ? `The Gentlesmith region matches the bound Profile v1 manifest, but writes are currently blocked: ${gentleAi}`
+            : "The Gentlesmith region matches the bound Profile v1 manifest.",
+          { command: "gentlesmith status", writes: "nothing" },
+        ),
+        ...(gentleAi ? { writeBlockedReason: gentleAi } : {}),
+      };
     }
     if (managed !== "drifted") return legacyEntry({ name, path, written: link?.resolved ?? path, installed, source: bytes!, registrationCommand, linkNote }, context);
   }
@@ -243,49 +265,12 @@ function inspectionRefusal(path: string, error: unknown): string {
   return `${head}: ${error instanceof Error ? error.message : String(error)}`;
 }
 
-/** Mirrors the ownership evidence rule: an installed gentle-ai that is not a verified supported
- * release, or whose state cannot be read, makes every write to its carriers block. A release that is
- * verified only for named files admits a destination at one of those files, and only when the file
- * the write lands in is that same file, so a link to another carrier cannot borrow the admission. */
+/** Delegates to the shared ownership compatibility check so `guide --check`, `status`, and
+ * `v1 preview` agree on when gentle-ai blocks writes. */
 async function gentleAiRefusal(deps: GuideCheckDependencies, path: string, written: string): Promise<string | undefined> {
-  const version = await deps.observeGentleAi();
-  if (version.status === "absent") return undefined;
-  const supported = deps.supportedGentleAiVersions.join(", ");
-  if (version.status === "present-unverified") {
-    return `gentle-ai${version.version ? ` ${version.version}` : ""} is installed but its version could not be verified (supported: ${supported}); ownership checks block writes until a verified supported release is installed.`;
-  }
-  const listed = deps.supportedGentleAiVersions.includes(version.version);
-  const entries = deps.fileScopedGentleAiVersions ?? [];
-  const candidate = listed ? undefined : fileScopedGentleAiVersion(entries, version.version, deps.home, path);
-  const fileScoped = candidate && fileScopedGentleAiVersion(entries, version.version, deps.home, written) === candidate
-    ? candidate : undefined;
-  if (!listed && !fileScoped) {
-    return `gentle-ai ${version.version} is not a supported version (supported: ${supported}); ownership checks block writes until a supported release is installed.`;
-  }
-  const statePath = join(deps.home, ".gentle-ai", "state.json");
-  const subject = `gentle-ai ${version.version} state (${statePath})`;
-  let state: string;
-  try { state = await readFile(statePath, "utf8"); }
-  catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return `${subject} is missing. ${STATE_CONSEQUENCE} ${STATE_REMEDY}`;
-    return `${subject} cannot be read (${code ?? "unknown error"}); restore read access to it. ${STATE_CONSEQUENCE}`;
-  }
-  const parsed = parseGentleAiState(state);
-  if (parsed === undefined) {
-    return `${subject} is corrupt: it is not valid JSON or lacks the installed agent list and a known persona. ${STATE_CONSEQUENCE} ${STATE_REMEDY}`;
-  }
-  const blocking = fileScoped ? blockingInstalledAgents(fileScoped, parsed.installedAgents) : [];
-  if (blocking.length > 0) {
-    return `gentle-ai ${version.version} is supported for ${path} only while ${blocking.join(", ")} is not installed: that agent writes this file in ${version.version} and Gentlesmith does not model its ownership, so writes to it are blocked.`;
-  }
-  return undefined;
+  const blocker = await checkGentleAiWriteBlocker(deps, path, written);
+  return blocker?.reason;
 }
-
-// gentle-ai records installed_agents and persona only on a real install or sync; its
-// --dry-run modes leave them unset. Neither is run from here: both rewrite agent files.
-const STATE_CONSEQUENCE = "Without it Gentlesmith cannot tell which agent files and regions gentle-ai owns, so every write to a file gentle-ai may manage is refused.";
-const STATE_REMEDY = "Run gentle-ai sync (preview it first with gentle-ai sync --dry-run) to rewrite the state for your installed agents; if the state still lacks them, rerun gentle-ai install for those agents. Then check again.";
 
 function safeDestination(spec: TargetSpec): string | null {
   try { return resolveUserPath(spec.destination); } catch { return null; }

@@ -33,11 +33,11 @@ async function fixture() {
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-function cli(state: Pick<Fixture, "home" | "runtime">, args = ["status", "--json"]) {
+function cli(state: Pick<Fixture, "home" | "runtime">, args = ["status", "--json"], pathEnv = "") {
   return Bun.spawnSync({
     cmd: [process.execPath, "run", join(repo, "bin/distribute.ts"), ...args],
     cwd: repo,
-    env: { HOME: state.home, GENTLESMITH_HOME: state.runtime, PATH: "", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "" },
+    env: { HOME: state.home, GENTLESMITH_HOME: state.runtime, PATH: pathEnv, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "" },
     stdout: "pipe", stderr: "pipe",
   });
 }
@@ -196,6 +196,73 @@ describe("status CLI", () => {
       });
       expect(result.targets[0]?.syncState).toBe("unknown");
       expect(result.targets[0]?.warnings.join(" ")).toContain("changed during");
+    } finally { await rm(state.root, { recursive: true, force: true }); }
+  });
+
+  test("surfaces gentle-ai compatibility warnings on in-sync targets without executing gentle-ai or mutating files", async () => {
+    const state = await fixture();
+    try {
+      const claudeDest = join(state.home, ".claude", "CLAUDE.md");
+      await mkdir(join(state.home, ".claude"), { recursive: true });
+      await Bun.write(claudeDest, Buffer.concat([
+        Buffer.from("<!-- gentle-ai:engram-protocol -->\nProtocol.\n<!-- /gentle-ai:engram-protocol -->\n\n"),
+        state.block,
+        Buffer.from("\n"),
+      ]));
+      await Bun.write(state.profile, "schemaVersion: 1\nname: desired-profile\nartifacts:\n  - ref: rule.md\ntargets:\n  claude:\n    adapter: markdown-managed-block\n  codex:\n    adapter: markdown-managed-block\n");
+      const graph = await buildResourceGraph(await loadProfileManifest(state.profile), { baseDir: state.root });
+      const claudeBlock = Buffer.from(`${BLOCK_START}\n\n${renderManagedMarkdown({ graph, targetName: "claude" }).content.trim()}\n\n${BLOCK_END}`);
+      await Bun.write(claudeDest, Buffer.concat([
+        Buffer.from("<!-- gentle-ai:engram-protocol -->\nProtocol.\n<!-- /gentle-ai:engram-protocol -->\n\n"),
+        claudeBlock,
+        Buffer.from("\n"),
+      ]));
+      await rm(state.target);
+      await Bun.write(join(state.runtime, "targets", "claude.yaml"), `agent: claude\nprofile: ${JSON.stringify(state.profile)}\ndestination: ${JSON.stringify(claudeDest)}\nmode: prepend\nenabled: true\n`);
+
+      const installGentleAi = async (version: string) => {
+        const pathDir = join(state.root, `path-${version}`);
+        const versionRoot = join(state.root, "Cellar", "gentle-ai", version);
+        const binary = join(versionRoot, "bin", "gentle-ai");
+        const sentinel = join(state.root, `executed-${version}`);
+        await mkdir(join(versionRoot, "bin"), { recursive: true });
+        await mkdir(pathDir, { recursive: true });
+        await Bun.write(binary, `#!/bin/sh\nprintf executed > ${JSON.stringify(sentinel)}\n`);
+        await chmod(binary, 0o755);
+        await Bun.write(join(versionRoot, "INSTALL_RECEIPT.json"), JSON.stringify({
+          source: { tap: "gentleman-programming/tap", spec: "stable", versions: { stable: version } },
+        }));
+        await symlink(binary, join(pathDir, "gentle-ai"));
+        await mkdir(join(state.home, ".gentle-ai"), { recursive: true });
+        await Bun.write(join(state.home, ".gentle-ai", "state.json"), JSON.stringify({ installed_agents: ["claude-code"], persona: "custom" }));
+        return { pathDir, sentinel };
+      };
+
+      // Compatible 5.3.0 on ~/.claude/CLAUDE.md: zero warnings, no writeBlockedReason.
+      const v530 = await installGentleAi("5.3.0");
+      const okJson = JSON.parse(cli(state, ["status", "--json"], v530.pathDir).stdout.toString());
+      expect(okJson.targets[0]).toMatchObject({ name: "claude", syncState: "in-sync", warnings: [] });
+      expect(okJson.targets[0].writeBlockedReason).toBeUndefined();
+      expect(existsSync(v530.sentinel)).toBe(false);
+
+      // Unsupported 6.0.0 on ~/.claude/CLAUDE.md: stays in-sync AND surfaces write-blocked warning in JSON and text.
+      const v600 = await installGentleAi("6.0.0");
+      const before = await files(state.root);
+      const blockedJsonRes = cli(state, ["status", "--json"], v600.pathDir);
+      expect(blockedJsonRes.exitCode).toBe(0);
+      const blockedJson = JSON.parse(blockedJsonRes.stdout.toString());
+      expect(blockedJson.targets[0].syncState).toBe("in-sync");
+      expect(blockedJson.targets[0].writeBlockedReason).toContain("6.0.0");
+      expect(blockedJson.targets[0].warnings.join(" ")).toContain("writes blocked");
+      expect(blockedJson.targets[0].warnings.join(" ")).toContain("6.0.0");
+
+      const blockedTextRes = cli(state, ["status"], v600.pathDir);
+      expect(blockedTextRes.exitCode).toBe(0);
+      const blockedText = blockedTextRes.stdout.toString();
+      expect(blockedText).toContain("writes blocked");
+      expect(blockedText).toContain("6.0.0");
+      expect(await files(state.root)).toEqual(before);
+      expect(existsSync(v600.sentinel)).toBe(false);
     } finally { await rm(state.root, { recursive: true, force: true }); }
   });
 });

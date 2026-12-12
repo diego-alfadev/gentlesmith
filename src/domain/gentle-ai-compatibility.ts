@@ -14,6 +14,13 @@ export interface FileScopedGentleAiVersion {
   blockedWhenInstalled: readonly string[];
 }
 
+/** A carrier contract admitted by evidence (verified version + valid state + well-formed regions)
+ * for a verified gentle-ai release line, named by its path relative to HOME. */
+export interface GentleAiCarrierContract {
+  file: string;
+  blockedWhenInstalled: readonly string[];
+}
+
 // Checked against the v5.1.0 tag source:
 // - .claude/CLAUDE.md: the claude adapter still writes ~/.claude/CLAUDE.md with markdown sections, and
 //   the marker grammar and markdown section merge are unchanged since 4.3.1 (the adapter diff is only
@@ -27,6 +34,20 @@ export const FILE_SCOPED_GENTLE_AI_VERSIONS: readonly FileScopedGentleAiVersion[
   Object.freeze({ version: "5.1.0", releaseCommit: "d64b1c1baa22cf34d3a8da29050d57103a07cf6a", file: "AGENTS.md", blockedWhenInstalled: Object.freeze(["openclaw"]) }),
 ]);
 
+/** Verified section-marker carriers admitted for strict stable gentle-ai 5.x releases (>= 5.1.0, < 6.0.0).
+ * Multi-file 5.x carriers (~/.codex/AGENTS.md, ~/.gemini/GEMINI.md) remain deliberately excluded. */
+export const FILE_SCOPED_GENTLE_AI_5X_CONTRACTS: readonly GentleAiCarrierContract[] = Object.freeze([
+  Object.freeze({ file: ".claude/CLAUDE.md", blockedWhenInstalled: Object.freeze([]) }),
+  Object.freeze({ file: "AGENTS.md", blockedWhenInstalled: Object.freeze(["openclaw"]) }),
+]);
+
+const STRICT_FIVE_X_SEMVER = /^5\.([1-9]\d*)\.(0|[1-9]\d*)$/;
+
+/** True for strict stable gentle-ai 5.x semver releases >= 5.1.0 and < 6.0.0 (no prerelease/build tags). */
+export function isContractAdmittedGentleAi5xVersion(version: string): boolean {
+  return STRICT_FIVE_X_SEMVER.test(version);
+}
+
 /** The file-scoped entry for `version` whose file is `path` under `home`, if any. */
 export function fileScopedGentleAiVersion(
   entries: readonly FileScopedGentleAiVersion[], version: string, home: string, path: string,
@@ -35,9 +56,86 @@ export function fileScopedGentleAiVersion(
   return entries.find((entry) => entry.version === version && resolve(home, entry.file) === target);
 }
 
-/** Installed agents that keep a file-scoped entry blocked. */
-export function blockingInstalledAgents(entry: FileScopedGentleAiVersion, installedAgents: readonly string[]): string[] {
+/** Installed agents that keep a file-scoped entry or carrier contract blocked. */
+export function blockingInstalledAgents(
+  entry: Pick<FileScopedGentleAiVersion, "blockedWhenInstalled">, installedAgents: readonly string[],
+): string[] {
   return entry.blockedWhenInstalled.filter((agent) => installedAgents.includes(agent));
+}
+
+export interface FileScopedGentleAiContractInput {
+  version: string;
+  home: string;
+  path: string;
+  fileScopedVersions?: readonly FileScopedGentleAiVersion[];
+  contracts?: readonly GentleAiCarrierContract[];
+  allow5xContract?: boolean;
+}
+
+export interface MatchedGentleAiCarrierContract extends GentleAiCarrierContract {
+  source: "pinned" | "contract-5x";
+}
+
+/** Resolves a carrier contract for `version` at `path` under `home`.
+ * Exact entries in `fileScopedVersions` are checked first. When no exact entry matches, strict
+ * stable 5.x releases (>= 5.1.0, < 6.0.0) are admitted against `contracts` only when enabled
+ * (`allow5xContract: true`, custom `contracts`, or the default `FILE_SCOPED_GENTLE_AI_VERSIONS` list).
+ * Explicit caller overrides such as `fileScopedVersions: []` keep 5.x contract admission disabled. */
+export function fileScopedGentleAiContract(
+  input: FileScopedGentleAiContractInput,
+): MatchedGentleAiCarrierContract | undefined {
+  const entries = input.fileScopedVersions ?? [];
+  const pinned = fileScopedGentleAiVersion(entries, input.version, input.home, input.path);
+  if (pinned) {
+    return { file: pinned.file, blockedWhenInstalled: pinned.blockedWhenInstalled, source: "pinned" };
+  }
+  const allow5x = input.allow5xContract
+    ?? (input.contracts !== undefined || input.fileScopedVersions === FILE_SCOPED_GENTLE_AI_VERSIONS);
+  if (!allow5x || !isContractAdmittedGentleAi5xVersion(input.version)) return undefined;
+  const target = resolve(input.path);
+  const contracts = input.contracts ?? FILE_SCOPED_GENTLE_AI_5X_CONTRACTS;
+  const matched = contracts.find((contract) => resolve(input.home, contract.file) === target);
+  return matched ? { ...matched, source: "contract-5x" } : undefined;
+}
+
+export type GentleAiCarrierAdmission =
+  | { admitted: true; mode: "global" | "pinned-file-scoped" | "contract-5x"; contract?: GentleAiCarrierContract }
+  | {
+      admitted: false;
+      code: "version-unsupported" | "carrier-not-admitted" | "blocking-installed-agent";
+      blockingAgents?: readonly string[];
+    };
+
+/** Evaluates whether a verified gentle-ai version is admitted on `path` given `installedAgents`. */
+export function admitGentleAiCarrierByContract(
+  input: FileScopedGentleAiContractInput & {
+    installedAgents: readonly string[];
+    supportedVersions?: readonly string[];
+  },
+): GentleAiCarrierAdmission {
+  if ((input.supportedVersions ?? []).includes(input.version)) {
+    return { admitted: true, mode: "global" };
+  }
+  const contract = fileScopedGentleAiContract(input);
+  if (!contract) {
+    const allow5x = input.allow5xContract
+      ?? (input.contracts !== undefined || input.fileScopedVersions === FILE_SCOPED_GENTLE_AI_VERSIONS);
+    const knownFileScopedVersion = (input.fileScopedVersions ?? []).some((entry) => entry.version === input.version)
+      || (allow5x && isContractAdmittedGentleAi5xVersion(input.version));
+    return {
+      admitted: false,
+      code: knownFileScopedVersion ? "carrier-not-admitted" : "version-unsupported",
+    };
+  }
+  const blocking = blockingInstalledAgents(contract, input.installedAgents);
+  if (blocking.length > 0) {
+    return { admitted: false, code: "blocking-installed-agent", blockingAgents: blocking };
+  }
+  return {
+    admitted: true,
+    mode: contract.source === "pinned" ? "pinned-file-scoped" : "contract-5x",
+    contract: { file: contract.file, blockedWhenInstalled: contract.blockedWhenInstalled },
+  };
 }
 
 export type CompatibilityStatus ="compatible" | "incompatible" | "ambiguous";

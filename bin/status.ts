@@ -1,11 +1,19 @@
 #!/usr/bin/env bun
 
+import { homedir } from "node:os";
+import { createGentleAiVersionObserver } from "../src/adapters/gentle-ai-version-observer";
 import { observeDeploymentStatus, type TargetStatus } from "../src/application/deployment-status";
+import { FILE_SCOPED_GENTLE_AI_VERSIONS, SUPPORTED_GENTLE_AI_VERSIONS } from "../src/domain/gentle-ai-compatibility";
 import { resolveRuntimePaths } from "./runtime";
 
 export async function runStatus(args: string[] = []): Promise<void> {
   if (args.some(arg => arg !== "--json") || args.length > 1) throw new Error("Usage: gentlesmith status [--json] (read-only)");
-  const report = await observeDeploymentStatus(resolveRuntimePaths());
+  const report = await observeDeploymentStatus(resolveRuntimePaths(), undefined, {
+    home: process.env.HOME ?? homedir(),
+    observeGentleAi: createGentleAiVersionObserver({ path: process.env.PATH ?? "", cwd: process.cwd() }),
+    supportedGentleAiVersions: SUPPORTED_GENTLE_AI_VERSIONS,
+    fileScopedGentleAiVersions: FILE_SCOPED_GENTLE_AI_VERSIONS,
+  });
   if (args.includes("--json")) {
     console.log(JSON.stringify(report, null, 2));
     return;
@@ -23,7 +31,7 @@ export async function runStatus(args: string[] = []): Promise<void> {
   printTable(report.targets);
   for (const status of report.targets) {
     for (const warning of status.warnings) console.log(`  - ${status.name}: ${warning}`);
-    if (status.syncState !== "in-sync") console.log(`  - ${status.name}: ${status.nextAction}`);
+    if (status.syncState !== "in-sync" || status.writeBlockedReason) console.log(`  - ${status.name}: ${status.nextAction}`);
   }
   console.log("\nEquality is not proof of agent behavior, historical profile identity or write permission.");
 }

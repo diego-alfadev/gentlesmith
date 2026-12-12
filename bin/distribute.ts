@@ -25,9 +25,24 @@ import { prepareOwnershipPreflight, revalidateOwnershipPreflight, type Ownership
 import { inspectFilesystemIdentity, primaryFilesystemResourceKey, revalidateFilesystemIdentity, type FilesystemIdentityInput } from "../src/adapters/node-filesystem-identity";
 import { assertDestinationLinkUnchanged, resolveDestinationLink, type DestinationLink } from "../src/adapters/destination-link";
 import { createGentleAiVersionObserver } from "../src/adapters/gentle-ai-version-observer";
-import { createLocalManagerOwnershipEvidenceProviders, scopeManagerEvidenceToWrite } from "../src/adapters/local-manager-ownership-evidence";
+import {
+  createLocalManagerOwnershipEvidenceProviders,
+  explainGentleAiPreflightBlock,
+  formatOwnershipPreflightBlock,
+  scopeManagerEvidenceToWrite,
+  type OwnershipBlockExplanation,
+} from "../src/adapters/local-manager-ownership-evidence";
 import { FILE_SCOPED_GENTLE_AI_VERSIONS, SUPPORTED_GENTLE_AI_VERSIONS } from "../src/domain/gentle-ai-compatibility";
 import { type OwnershipClaim, type OwnershipEvidenceBatch, type OwnershipEvidenceDiagnostic, type OwnershipSourceSnapshot } from "../src/domain/ownership";
+
+class OwnershipPreflightBlockedError extends Error {
+  readonly details: readonly OwnershipBlockExplanation[];
+  constructor(message: string, details: readonly OwnershipBlockExplanation[]) {
+    super(message);
+    this.name = "OwnershipPreflightBlockedError";
+    this.details = details;
+  }
+}
 
 const PATHS = resolveRuntimePaths();
 
@@ -842,7 +857,12 @@ export function createGuideOperations(): GuideOperations {
     adopt: (name, hash) => applyTargetAdoption(PATHS.runtimeHome, name, hash),
     preview: (profile, name) => runProfileV1Preview(["--profile", profile, "--target", name], true),
     apply: (profile, name, hash) => runProfileV1Apply(["--profile", profile, "--target", name, "--preview-hash", hash, "--apply"], true),
-    status: () => observeDeploymentStatus(PATHS),
+    status: () => observeDeploymentStatus(PATHS, undefined, {
+      home: process.env.HOME ?? homedir(),
+      observeGentleAi: createGentleAiVersionObserver({ path: process.env.PATH ?? "", cwd: process.cwd() }),
+      supportedGentleAiVersions: SUPPORTED_GENTLE_AI_VERSIONS,
+      fileScopedGentleAiVersions: FILE_SCOPED_GENTLE_AI_VERSIONS,
+    }),
     undo: (name, transaction, apply, hash) => runProfileV1Undo([name, "--transaction", transaction,
       ...(apply ? ["--apply", "--expect-undo-sha", hash!] : [])], true),
   };
@@ -1086,8 +1106,21 @@ async function authorizeCommandWrites(
     console.warn(`  WARNING: ownership preflight: ${diagnostic.code} (${diagnostic.source}: ${diagnostic.subject})`);
   }
   if (!result.prepared) {
-    const blocks = result.diagnostics.filter(({ severity }) => severity === "block");
-    throw new Error(`ownership preflight blocked: ${blocks.map((item) => item.code).join(", ")}`);
+    const blocks = result.diagnostics.filter(({ severity }) => severity === "block").map((item) => item.code);
+    const firstPlan = items[0]?.plan;
+    const explanation = explainGentleAiPreflightBlock({
+      blockCodes: blocks,
+      diagnostics: result.diagnostics,
+      evidence: result.evidence,
+      carrierPath: firstPlan && "destinationResolved" in firstPlan ? firstPlan.destinationResolved : undefined,
+      home: process.env.HOME ?? homedir(),
+      supportedGentleAiVersions: SUPPORTED_GENTLE_AI_VERSIONS,
+      fileScopedGentleAiVersions: FILE_SCOPED_GENTLE_AI_VERSIONS,
+    });
+    throw new OwnershipPreflightBlockedError(
+      formatOwnershipPreflightBlock("ownership preflight blocked", blocks, explanation),
+      explanation ? [explanation] : [],
+    );
   }
   const final = await revalidateOwnershipPreflight(result.prepared, ports);
   if (!final.valid) {
@@ -1450,7 +1483,22 @@ async function profileV1UndoAuthority(resources: ProfileV1UndoResources) {
     { identityInput: identityFor(resources.target.path), claim: { claimId: "undo:profile-scalar", ownerId: "gentlesmith", resourceId: "pending", ancestorResourceIds: [], mode: "config-entry", selector: "profile" } },
     { identityInput: identityFor(resources.destination.path), claim: { claimId: "undo:own-splice-inverse", ownerId: "gentlesmith", resourceId: "pending", ancestorResourceIds: [], mode: "managed-region", regionId: "gentlesmith:document" } },
   ] }, ports);
-  if (!preflight.prepared) throw new Error(`Profile v1 undo ownership blocked: ${preflight.diagnostics.filter(d => d.severity === "block").map(d => d.code).join(", ")}`);
+  if (!preflight.prepared) {
+    const codes = preflight.diagnostics.filter(d => d.severity === "block").map(d => d.code);
+    const explanation = explainGentleAiPreflightBlock({
+      blockCodes: codes,
+      diagnostics: preflight.diagnostics,
+      evidence: preflight.evidence,
+      carrierPath: resources.destination.path,
+      home: process.env.HOME ?? homedir(),
+      supportedGentleAiVersions: SUPPORTED_GENTLE_AI_VERSIONS,
+      fileScopedGentleAiVersions: FILE_SCOPED_GENTLE_AI_VERSIONS,
+    });
+    throw new OwnershipPreflightBlockedError(
+      formatOwnershipPreflightBlock("Profile v1 undo ownership blocked", codes, explanation),
+      explanation ? [explanation] : [],
+    );
+  }
   const evidence = scopeManagerEvidenceToWrite(preflight.prepared.evidence,
     await Promise.all([resources.target.path, resources.destination.path].map(path => inspectFilesystemIdentity(identityFor(path)))),
     await Promise.all(carriers.map(({ identityInput }) => inspectFilesystemIdentity(identityInput))));
@@ -1675,7 +1723,22 @@ async function profileV1Authority(installed: NamedTarget, candidate: TargetSpec,
     { identityInput: identityFor(installed.path), claim: { claimId: "v1:profile-scalar", ownerId: "gentlesmith", resourceId: "pending", ancestorResourceIds: [], mode: "config-entry", selector: "profile" } },
     { identityInput: identityFor(destination.path), claim: { claimId: "v1:own-splice", ownerId: "gentlesmith", resourceId: "pending", ancestorResourceIds: [], mode: "managed-region", regionId: "gentlesmith:document" } },
   ]}, ports);
-  if (!preflight.prepared) throw new Error(`ownership preflight blocked: ${preflight.diagnostics.filter(d=>d.severity === "block").map(d=>d.code).join(", ")}`);
+  if (!preflight.prepared) {
+    const codes = preflight.diagnostics.filter(d => d.severity === "block").map(d => d.code);
+    const explanation = explainGentleAiPreflightBlock({
+      blockCodes: codes,
+      diagnostics: preflight.diagnostics,
+      evidence: preflight.evidence,
+      carrierPath: destination.path,
+      home: process.env.HOME ?? homedir(),
+      supportedGentleAiVersions: SUPPORTED_GENTLE_AI_VERSIONS,
+      fileScopedGentleAiVersions: FILE_SCOPED_GENTLE_AI_VERSIONS,
+    });
+    throw new OwnershipPreflightBlockedError(
+      formatOwnershipPreflightBlock("ownership preflight blocked", codes, explanation),
+      explanation ? [explanation] : [],
+    );
+  }
   const recheck = await revalidateOwnershipPreflight(preflight.prepared, ports);
   if (!recheck.valid) throw new Error("Profile v1 ownership evidence drifted.");
   const destinationIdentity = identities[1]!;
@@ -1773,6 +1836,7 @@ async function runProfileV1Preview(args: string[], silent = false) {
   const candidate = { ...installed.spec, profile: profilePath };
   let changes: Array<Record<string, string>> = [];
   const conflicts: string[] = [];
+  const conflictDetails: OwnershipBlockExplanation[] = [];
   let hash: string | undefined;
   let previewPath: string | undefined;
   let view: GuideView | undefined;
@@ -1822,6 +1886,7 @@ async function runProfileV1Preview(args: string[], silent = false) {
   } catch (error) {
     changes = [];
     conflicts.push(error instanceof Error ? error.message : String(error));
+    if (error instanceof OwnershipPreflightBlockedError) conflictDetails.push(...error.details);
   }
 
   const report = {
@@ -1837,6 +1902,7 @@ async function runProfileV1Preview(args: string[], silent = false) {
     },
     changes,
     conflicts,
+    ...(conflictDetails.length > 0 ? { conflictDetails } : {}),
     previewHash: hash,
     previewPath,
     nextAction: conflicts.length > 0

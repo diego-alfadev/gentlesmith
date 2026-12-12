@@ -6,6 +6,10 @@ import {
   type OwnershipEvidenceProvider,
   type PreflightIdentitySnapshot,
 } from "../src/application/ownership-preflight";
+import {
+  explainGentleAiPreflightBlock,
+  formatOwnershipPreflightBlock,
+} from "../src/adapters/local-manager-ownership-evidence";
 import type {
   OwnershipClaim,
   OwnershipEvidenceBatch,
@@ -311,5 +315,61 @@ describe("ownership preflight", () => {
         source: "evidence",
         subject: "mutating",
       }]);
+  });
+
+  test("explains gentle-ai whole-file blocks only when gentle-ai's own whole-file claim collided", async () => {
+    const gentleAiForeign = whole("gentle-ai:whole:alias:other", "local:gentle-ai");
+    gentleAiForeign.resourceId = "alias:other";
+    const otherProviderWhole = whole("other:whole:alias:target", "other");
+    otherProviderWhole.resourceId = "alias:target";
+    const gentleAiBatch: OwnershipEvidenceBatch = {
+      ...batch("local:gentle-ai", [gentleAiForeign]),
+      providerVersion: "6.0.0",
+      diagnostics: [{ providerId: "local:gentle-ai", code: "gentle-ai-version-unsupported", severity: "warning" }],
+    };
+    const otherBatch = batch("other", [otherProviderWhole]);
+
+    const blockedByOther = await prepareOwnershipPreflight({
+      operationId: "other-block",
+      claims: [{ claim: region("planned", "gentlesmith", "gentlesmith:document"), identityInput: "target" }],
+    }, {
+      filesystem: filesystem({ target: identity("/home/user/other.md", "alias:target") }),
+      evidenceProviders: [provider(gentleAiBatch), provider(otherBatch)],
+    });
+    expect(blockedByOther.outcome).toBe("block");
+    expect(blockedByOther.evidence).toHaveLength(2);
+    expect(explainGentleAiPreflightBlock({
+      blockCodes: ["whole-file-intersection"],
+      diagnostics: blockedByOther.diagnostics,
+      evidence: blockedByOther.evidence,
+      carrierPath: "/home/user/other.md",
+      home: "/home/user",
+    })).toBeUndefined();
+
+    const gentleAiDirect = whole("gentle-ai:whole:alias:target", "local:gentle-ai");
+    gentleAiDirect.resourceId = "alias:target";
+    const blockedByGentleAi = await prepareOwnershipPreflight({
+      operationId: "gentle-ai-block",
+      claims: [{ claim: region("planned", "gentlesmith", "gentlesmith:document"), identityInput: "target" }],
+    }, {
+      filesystem: filesystem({ target: identity("/home/user/.claude/CLAUDE.md", "alias:target") }),
+      evidenceProviders: [provider({ ...gentleAiBatch, claims: [gentleAiDirect] })],
+    });
+    const explanation = explainGentleAiPreflightBlock({
+      blockCodes: ["whole-file-intersection"],
+      diagnostics: blockedByGentleAi.diagnostics,
+      evidence: blockedByGentleAi.evidence,
+      carrierPath: "/home/user/.claude/CLAUDE.md",
+      home: "/home/user",
+    });
+    expect(explanation).toMatchObject({
+      code: "whole-file-intersection",
+      provider: "local:gentle-ai",
+      version: "6.0.0",
+      carrierPath: "/home/user/.claude/CLAUDE.md",
+    });
+    const formatted = formatOwnershipPreflightBlock("ownership preflight blocked", ["whole-file-intersection"], explanation);
+    expect(formatted).toContain("ownership preflight blocked: whole-file-intersection — ");
+    expect(formatted).toContain("6.0.0");
   });
 });

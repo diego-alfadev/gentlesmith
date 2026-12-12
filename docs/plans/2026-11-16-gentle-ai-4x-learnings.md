@@ -78,3 +78,23 @@ Two side notes:
 
 - The 4.4.0 and 4.5.0 release notes declare no breaking changes although owned content moved between files. Release notes are not a reliable ownership signal.
 - The 4.5.0 Codex split (small always-loaded core plus on-demand modules) is the same progressive-disclosure direction the context-engineering review recommends, and it would cut most of the 100 KB currently loaded by Codex on this machine after an upgrade.
+
+### 5.3.0: live upgrade and Antigravity audit (2026-12-11)
+
+Observed live during `gentle-ai upgrade` (`5.1.0 → 5.3.0`) followed by `gentle-ai sync --agent antigravity` on macOS, audited before and after with `gentlesmith` (`scan`, `status`, `audit`, `guide --check`, `v1 preview`) and SHA-256 snapshots of `~/.gemini/` [L]:
+
+1. **Zero-byte upgrade silently broke `v1 preview` on already-adopted targets.**
+   - `managed_asset_digest` was identical between `5.1.0` and `5.3.0` (`sha256:c757216e...`), so `gentle-ai sync --agent antigravity` changed **0 bytes** across all 37 tracked files under `~/.gemini/` and left `~/.claude/CLAUDE.md` untouched [L].
+   - After `installed_binary_version` moved to `5.3.0`, `gentlesmith status` and `gentlesmith guide --check` both kept reporting `claude` and `agents` as `managed-in-sync` with no warning, while `gentlesmith v1 preview --target claude --json` failed closed with the opaque conflict `"ownership preflight blocked: whole-file-intersection"` because `FILE_SCOPED_GENTLE_AI_VERSIONS` (`src/domain/gentle-ai-compatibility.ts:25-28`) pins `5.1.0` only [L].
+   - This reproduces the exact P1.1 failure mode (`docs/plans/2026-11-15-phase-1-adoption-design.md`) on every upstream bump until exact version pins are replaced by contract/evidence checks and surfaced consistently in `status`, `guide --check`, and `v1 preview`.
+2. **Antigravity 5.x delivery surface diverges from Gentlesmith's current model.**
+   - `gentle-ai` 5.x delivers Antigravity rules as standalone `always_on` files under `~/.gemini/config/rules/gentle-ai-*.md`, subagents under `~/.gemini/config/agents/jd-*.md`, and Engram as a native plugin under `~/.gemini/config/plugins/gentle-ai-engram/` (`plugin.json`, `mcp_config.json`, `hooks.json`) [L].
+   - Gentlesmith still points `targets/antigravity.yaml` and `bin/distribute.ts:1500` at `~/.gemini/GEMINI.md`, excludes Antigravity/Gemini from `gentlesmith audit` (which currently covers `claude-code`, `codex`, `opencode` only), and omits `~/.gemini/config/plugins/*/mcp_config.json` in `src/application/detect-capabilities.ts:70-86` (missing Engram MCP) [L].
+3. **Host-client config isolation can half-load an Antigravity harness.**
+   - T3 Code runs Antigravity against an isolated provider directory (`~/.t3/userdata/providers/antigravity/<hash>/config/`) that symlinked only `mcp_config.json` and `skills` to `~/.gemini/config/`, omitting `rules`, `agents`, and `plugins` [L].
+   - Without those symlinks, Antigravity fell back to `~/.gemini/GEMINI.md`, whose Gemini CLI `@./gentle-ai/*.md` directives are not expanded by Antigravity (leaving literal `@./...` lines in the prompt and Engram/orchestrator rules absent). Symlinking `rules`, `agents`, and `plugins` restored full parity on restart [L].
+4. **`gentle-ai` CLI automation friction observed during the upgrade.**
+   - `gentle-ai sync --agent antigravity --dry-run` blocked on an interactive stdin prompt (`Update available: 5.1.0 → 5.3.0. Apply now? [Y/n]:`) even under `--dry-run` [L].
+   - `--dry-run` reported `Prepare steps: 1, Apply steps: 12`, whereas the real `sync` short-circuited on the matching `managed_asset_digest` (`All managed assets are already up to date. No files changed.`) [L].
+   - Single-agent `gentle-ai sync --agent antigravity` bumped the global `installed_binary_version` in `~/.gentle-ai/state.json` to `5.3.0`, causing `gentle-ai doctor` to mark all 6 installed agents as matching `5.3.0` [L].
+   - `gentle-ai update --help` ran the update check instead of printing help, and `gentle-ai upgrade --help` exited with `Error: unsupported upgrade argument: "--help"` [L].

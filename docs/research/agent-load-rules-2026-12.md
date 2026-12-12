@@ -96,17 +96,21 @@ The docs have split into v1 and v2 trees. The v2 pages omit some v1 details.
 
 ### 5. Gemini CLI, replaced by Antigravity CLI
 
-| Artifact | Gemini CLI | Antigravity CLI |
+| Artifact | Gemini CLI | Antigravity CLI / ACP |
 |---|---|---|
-| Instructions | `~/.gemini/GEMINI.md`, then workspace and ancestor GEMINI.md, then JIT scan of accessed dirs up to the trusted root. **All concatenated** [V18] | workspace `GEMINI.md` and `AGENTS.md`; global `~/.gemini/GEMINI.md` [V19] |
+| Instructions | `~/.gemini/GEMINI.md`, then workspace and ancestor GEMINI.md, then JIT scan of accessed dirs up to the trusted root. **All concatenated** [V18] | Workspace `GEMINI.md`, `AGENTS.md`, `.agents/rules/*.md` (walked up from CWD to repo root); global `~/.gemini/config/rules/*.md` (`trigger: always_on` eager, `model_decision` lazy) plus `~/.gemini/GEMINI.md` fallback [V19, L-2026-12-11] |
 | Rename | `context.fileName` (string or list) [V18][V20] | whether this carries over is unclear [search] |
-| Imports | `@./file.md`, relative or absolute; no depth limit documented [V18] | [I] same |
-| Settings | defaults < system-defaults.json < `~/.gemini/settings.json` < `.gemini/settings.json` < system `settings.json` < env < CLI [V20] | not documented [V19] |
-| MCP | `mcpServers` in settings.json [V20] | `~/.gemini/config/mcp_config.json`; workspace `.agents/mcp_config.json`; `url` becomes `serverUrl` [V19] |
-| Skills | `~/.gemini/skills`, `.gemini/skills` | `~/.gemini/skills` or `~/.gemini/antigravity-cli/skills`; **workspace `.agents/skills`** [V19] |
+| Imports | `@./file.md`, relative or absolute; no depth limit documented [V18] | `@[label](path)` inside rule files (24 KB per-file cap after expansion; 20,000-token aggregate always-on/global rules budget; over-budget rules demoted to path pointers). Gemini CLI `@./file.md` directives in `~/.gemini/GEMINI.md` are **not** expanded [L-2026-12-11] |
+| Settings | defaults < system-defaults.json < `~/.gemini/settings.json` < `.gemini/settings.json` < system `settings.json` < env < CLI [V20] | Global `~/.gemini/config/config.json` (plugin enablement, user settings) [L-2026-12-11] |
+| MCP | `mcpServers` in settings.json [V20] | `~/.gemini/config/mcp_config.json`; workspace `.agents/mcp_config.json`; plus any enabled plugin's `plugins/<name>/mcp_config.json` (e.g. `gentle-ai-engram`); `url` becomes `serverUrl` [V19, L-2026-12-11] |
+| Plugins & hooks | extensions [I] | `~/.gemini/config/plugins/<name>/` and `.agents/plugins/<name>/` (`plugin.json`, root `hooks.json`, `mcp_config.json`, `rules/`, `skills/`). Enabled by default unless `"disabled": true` or overridden in `config.json` [L-2026-12-11] |
+| Subagents | — | `~/.gemini/config/agents/*.md` (e.g. `gentle-ai` Judgment Day agents) [L-2026-12-11] |
+| Skills | `~/.gemini/skills`, `.gemini/skills` | `~/.gemini/config/skills/*/SKILL.md` (and `~/.gemini/skills` / `~/.gemini/antigravity-cli/skills`); **workspace `.agents/skills`**; plugin `skills/` [V19, L-2026-12-11] |
 | Commands / extensions | `.gemini/commands/*.toml`, extensions [I] | converted to skills and plugins via `agy plugin import gemini` [V19] |
 
 Gemini CLI env vars: `GEMINI_CLI_HOME`, `GEMINI_CLI_SYSTEM_SETTINGS_PATH`, `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`. The discovery depth limit is `context.discoveryMaxDirs` [V20].
+
+**Host-client relocation note [L-2026-12-11]:** ACP hosts such as T3 Code may mount an isolated provider config root (e.g. `~/.t3/userdata/providers/antigravity/<hash>/config/`) that symlinks only a subset of `~/.gemini/config/*` (observed: `mcp_config.json` and `skills` linked; `rules`, `agents`, and `plugins` omitted). When omitted, Antigravity silently skips global rules, subagents, and plugin MCPs/hooks (including `gentle-ai-engram`) and falls back to raw `~/.gemini/GEMINI.md`.
 
 ### 6. VS Code / GitHub Copilot
 
@@ -162,7 +166,7 @@ These dimensions are what make the problem hard:
 ## Uncertain / changed recently
 
 1. **Cursor → Grok Build** (renamed 2026-11-30, per press reports). Docs now live at docs.grok.com. `.cursorrules` is absent from current docs. Behavior may differ by surface (Agents Window vs TUI) [V17].
-2. **Gemini CLI → Antigravity CLI** (2026-06-18). The settings.json schema and `context.fileName` support are unverified. Sources disagree on the MCP path: `~/.antigravity/` vs `~/.gemini/config/` [V19, search].
+2. **Gemini CLI → Antigravity CLI** (2026-06-18). Confirmed locally on 2026-12-11 against Antigravity's bundled `agy-customizations` docs and ACP runtime: global customizations live under `~/.gemini/config/` (`rules/`, `agents/`, `plugins/`, `skills/`, `mcp_config.json`, `config.json`), Antigravity uses `@[label](path)` rather than `@./file.md` imports, and plugin `mcp_config.json` / root `hooks.json` auto-load when enabled. `context.fileName` carryover remains unverified; ACP host-client config relocation (such as T3 Code's partial symlinks) is a distinct discovery edge case [V19, L-2026-12-11].
 3. **Codex managed-source order** contradicts itself between developers.openai.com and learn.chatgpt.com [V10]. Project-scope `mcp_servers` is not explicitly confirmed [I].
 4. **Claude AGENTS.md support** is new (v2.1.277+) and runs as a built-in plugin, so it can be disabled. The subdirectory per-file byte cap is unspecified [V1].
 5. **OpenCode v1 vs v2 docs** differ. v2 adds system-dir and per-dir walk details and drops the remote, custom and inline layers from its page [V13][V14].

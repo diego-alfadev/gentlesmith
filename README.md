@@ -141,7 +141,7 @@ gentlesmith coach assess --engine codex --model <model>
 gentlesmith coach assess --from <failed-bundle> --engine gemini --timeout 180
 ```
 
-Assisted operations require an explicit model, either through flags or the saved engine profile in `~/.gentlesmith/engine.yaml`. Gentlesmith never treats an unknown implicit model as an auditable assessment engine. Economical profiles remain available, but are marked `low-confidence` and stay proposal-only.
+Assisted operations require an explicit model, either through flags or the saved engine profile in `~/.gentlesmith/engine.yaml`. Gentlesmith never treats an unknown implicit model as an auditable assessment engine. `audit --advise` is the exception: without a configured model it uses the CLI's own default and says so. Economical profiles remain available, but are marked `low-confidence` and stay proposal-only.
 
 Offline operations such as scan, browse, inspect, validate, render, preview, import, and export do not require an installed generation engine.
 
@@ -215,7 +215,7 @@ Primary:
 | `gentlesmith forge --from-agents <file>` | Modularize existing personal/system agent instructions into Profile v1 |
 | `gentlesmith export --profile <profile>` | Review/share a profile package; add `--public` to enforce public portability |
 | `gentlesmith status [--json]` | Observe current bound desired profile versus live own-region bytes; no writes |
-| `gentlesmith audit [--agent <id>] [--json]` | Read-only: what each agent loads, who owns each block, what it costs, what is unsafe or duplicated |
+| `gentlesmith audit [--agent <id>] [--json] [--advise ...]` | Read-only: what each agent loads, who owns each block, what it costs, what is unsafe or duplicated; optional `--advise` asks a read-only engine for up to 5 ranked actions |
 | `gentlesmith v1 preview --profile <manifest> --target <target> --json` | Read-only preview with an exact apply hash |
 | `gentlesmith v1 apply --profile <manifest> --target <target> --preview-hash <hash> --apply` | Apply only the reviewed Profile v1 plan |
 
@@ -246,13 +246,18 @@ Advanced:
 gentlesmith audit                       # every agent, human-readable
 gentlesmith audit --agent codex         # one agent: claude-code, codex or opencode
 gentlesmith audit --json                # schema gentlesmith.audit/v1: agents, entries, findings, duplicates, tokenEstimate
+gentlesmith audit --advise              # up to 5 ranked actions from a read-only engine (codex, claude, or gemini)
+gentlesmith audit --advise --engine claude --model <model> --timeout 120
+gentlesmith audit --advise --json       # audit JSON plus one added advice field
 ```
+
+`--advise` sends only the redacted audit evidence (never raw files) to the chosen engine, prints at most 5 deterministically ranked actions citing `F#`/`D#` ids (with duplicate groups capped at 30 by repeated tokens), writes nothing and applies nothing. It discloses the engine, the model (`CLI default` when none was passed) and the redaction counts, and adds a fixed note whenever a cited duplicate includes text owned by `gentle-ai`. The engine is the one you pass, else the saved engine profile, else the first available of `codex`, `claude`, `gemini` with that CLI's own default model. Passing `--engine`, `--model` or `--timeout` without `--advise` exits 1.
 
 Unknown options and agents exit 1. A config that cannot be parsed is reported as a finding; the audit still exits 0.
 
-Secret values never print. Every displayed string, paths and marker ids included, has them replaced with `[REDACTED:<kind>]`. Detection covers known token shapes (`sk-`, `gh*_`, `AKIA`, private keys, bearer tokens, credentials in URLs) and `KEY=value` assignments to secret-named keys; other shapes are not recognized.
+Secret values never print. Every displayed string, paths and marker ids included, has them replaced with `[REDACTED:<kind>]`, and model advice text also has ANSI/control characters removed before printing. Detection covers known token shapes (`sk-`, `gh*_`, `AKIA`, private keys, bearer tokens, credentials in URLs) and `KEY=value` assignments to secret-named keys; other shapes are not recognized.
 
-Not evaluated yet: Codex hooks, OpenCode per-agent permission overrides and the `permissions` array, and Claude Code's `deny`/`ask` rules, per-project `allowedTools` and managed settings.
+Not evaluated yet: Codex hooks, OpenCode per-agent permission overrides and the `permissions` array, and Claude Code's `deny`/`ask` rules, per-project `allowedTools` and managed settings. For `--advise`, per-agent engine routing and read-only OpenCode execution are not implemented yet (`--engine opencode` and saved OpenCode profiles are currently refused).
 
 ## Installed targets
 

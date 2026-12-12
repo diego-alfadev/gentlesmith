@@ -756,10 +756,12 @@ Primary:
                                 interactively review/apply one target; optional exact undo
                                 requires an interactive terminal (exits 1 otherwise)
   gentlesmith scan               detect importable agent instruction sources
-  gentlesmith audit [--agent <id>] [--json]
+  gentlesmith audit [--agent <id>] [--json] [--advise [--engine <id>] [--model <m>] [--timeout <seconds>]]
                                 read-only: what each agent loads, from where, in what order,
                                 who owns each block, estimated token cost, security findings
-                                and duplicates; secret values print as [REDACTED:<kind>]
+                                and duplicates; secret values print as [REDACTED:<kind>];
+                                --advise sends the redacted audit to a read-only engine
+                                (codex, claude, or gemini) for up to 5 ranked actions
   gentlesmith coach cleanup      plan source/capability cleanup from scan
   gentlesmith coach cleanup --engines         list supported local engines
   gentlesmith coach assess       compare user intent against detected harness state

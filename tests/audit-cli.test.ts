@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readdir, realpath } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -28,11 +28,11 @@ async function fixture() {
   return { root, home, runtime, project };
 }
 
-function cli(state: Awaited<ReturnType<typeof fixture>>, args: string[]) {
+function cli(state: Awaited<ReturnType<typeof fixture>>, args: string[], pathEnv = "") {
   return Bun.spawnSync({
     cmd: [process.execPath, "run", join(repo, "bin/distribute.ts"), "audit", ...args],
     cwd: state.project,
-    env: { HOME: state.home, GENTLESMITH_HOME: state.runtime, PATH: "", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "" },
+    env: { HOME: state.home, GENTLESMITH_HOME: state.runtime, PATH: pathEnv, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "" },
     stdout: "pipe", stderr: "pipe",
   });
 }
@@ -296,4 +296,262 @@ test("audit --agent codex keeps duplicates to that agent", async () => {
   const audit = JSON.parse(result.stdout.toString());
   expect(audit.duplicates.every((group: { agents: string[] }) => group.agents.every((agent) => agent === "codex"))).toBe(true);
   expect(audit.agents[0].duplicateCounts).toMatchObject({ acrossAgents: 0 });
+});
+
+async function makeStubBin(stubs: Record<string, { reply?: string; exitCode?: number; stderr?: string; sleepSec?: number; capture?: boolean }>) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "gentlesmith-audit-stubs-")));
+  const binDir = join(dir, "bin");
+  await mkdir(binDir, { recursive: true });
+  const logs: Record<string, string> = {};
+  for (const [name, spec] of Object.entries(stubs)) {
+    const replyPath = join(dir, `${name}.reply`);
+    const logPath = join(dir, `${name}.args`);
+    logs[name] = logPath;
+    if (spec.reply !== undefined) await Bun.write(replyPath, spec.reply);
+    const lines = ["#!/bin/sh"];
+    if (spec.capture) {
+      lines.push(`: > ${JSON.stringify(logPath)}`);
+      lines.push(`for a in "$@"; do printf '%s\\n---ARG---\\n' "$a" >> ${JSON.stringify(logPath)}; done`);
+    }
+    if (spec.sleepSec !== undefined) {
+      lines.push(`/bin/sleep ${spec.sleepSec}`);
+    }
+    if (spec.stderr !== undefined) {
+      lines.push(`printf '%s\\n' ${JSON.stringify(spec.stderr)} >&2`);
+    }
+    if (spec.reply !== undefined) {
+      lines.push(`while IFS= read -r line || [ -n "$line" ]; do printf '%s\\n' "$line"; done < ${JSON.stringify(replyPath)}`);
+    }
+    lines.push(`exit ${spec.exitCode ?? 0}`);
+    const scriptPath = join(binDir, name);
+    await Bun.write(scriptPath, `${lines.join("\n")}\n`);
+    await chmod(scriptPath, 0o755);
+  }
+  return { dir, binDir, logs };
+}
+
+test("audit rejects --engine, --model, and --timeout without --advise and writes nothing", async () => {
+  const state = await fixture();
+  const before = await snapshot(state.root);
+  for (const args of [["--engine", "codex"], ["--model", "gpt-5"], ["--timeout", "10"]]) {
+    const res = cli(state, args);
+    expect(res.exitCode).toBe(1);
+    expect(res.stdout.toString()).toBe("");
+    expect(res.stderr.toString()).toContain("--advise");
+  }
+  expect(await snapshot(state.root)).toEqual(before);
+});
+
+test("audit --advise refuses --engine opencode and saved opencode profiles", async () => {
+  const state = await fixture();
+  const stubs = await makeStubBin({ opencode: { reply: '{"actions":[]}' }, codex: { reply: '{"actions":[]}' } });
+  const before = await snapshot(state.root);
+
+  const explicit = cli(state, ["--advise", "--engine", "opencode"], stubs.binDir);
+  expect(explicit.exitCode).toBe(1);
+  expect(explicit.stdout.toString()).toBe("");
+  expect(explicit.stderr.toString().toLowerCase()).toContain("opencode");
+  expect(await snapshot(state.root)).toEqual(before);
+
+  await Bun.write(
+    join(state.runtime, "engine.yaml"),
+    "engine: opencode\nmodel: openai/gpt-5\nposture: balanced\nrisk: standard\nconfiguredAt: 2026-12-12T00:00:00.000Z\n",
+  );
+  const beforeWithProfile = await snapshot(state.root);
+  const fromProfile = cli(state, ["--advise"], stubs.binDir);
+  expect(fromProfile.exitCode).toBe(1);
+  expect(fromProfile.stdout.toString()).toBe("");
+  expect(fromProfile.stderr.toString().toLowerCase()).toContain("opencode");
+  expect(await snapshot(state.root)).toEqual(beforeWithProfile);
+});
+
+test("audit --advise unconfigured uses first available engine with CLI default model, prints advice only, and writes nothing", async () => {
+  const state = await securityFixture();
+  const gentleSection = "## Managed Section\n\n" + SECTION_BODY;
+  await Bun.write(join(state.home, ".claude", "CLAUDE.md"), `<!-- gentle-ai:rules -->\n${gentleSection}<!-- /gentle-ai:rules -->\n`);
+  await Bun.write(join(state.project, "CLAUDE.md"), gentleSection);
+  const runtimeSecret = ["sk", "fakeadviseoutput0123456789abcd"].join("-");
+
+  const reply = JSON.stringify({
+    actions: [
+      {
+        title: `\x1b[31mFix managed duplicate ${runtimeSecret}\x1b[0m`,
+        do: "Review the gentle-ai block\nand project copy",
+        why: "Avoids paying repeated tokens",
+        basis: ["D1"],
+      },
+      {
+        title: "Tighten permissions",
+        do: "Disable bypassPermissions",
+        why: "Restores confirmation prompts",
+        basis: ["F1"],
+      },
+      {
+        title: "Hallucinated action",
+        do: "Do something",
+        why: "Fake evidence",
+        basis: ["F999"],
+      },
+    ],
+  });
+  const stubs = await makeStubBin({ claude: { reply, capture: true }, gemini: { reply: '{"actions":[]}' } });
+  const before = await snapshot(state.root);
+
+  const res = cli(state, ["--advise"], stubs.binDir);
+  expect(res.stderr.toString()).toBe("");
+  expect(res.exitCode).toBe(0);
+  const out = res.stdout.toString();
+  expect(out).not.toContain(runtimeSecret);
+  expect(out).not.toContain(LEAK);
+  expect(out).not.toContain("\x1b");
+  expect(out).toContain("[REDACTED:openai-key]");
+  expect(out).toContain("claude");
+  expect(out).toContain("CLI default");
+  expect(out).toContain("nothing was written or applied");
+  expect(out).toContain("Redacted before sending to the engine:");
+  expect(out).toContain("Dropped 1 invalid action");
+  expect(out).toContain("managed by gentle-ai and must not be edited by hand");
+  // Prints advice, not the full audit
+  expect(out).not.toContain("checked locations not present");
+  // High finding F1 ranks before duplicate D1
+  expect(out.indexOf("Tighten permissions")).toBeLessThan(out.indexOf("Fix managed duplicate"));
+  // Verify no --model was passed to claude CLI
+  const capturedArgs = await Bun.file(stubs.logs.claude).text();
+  expect(capturedArgs).not.toContain("\n--model\n");
+  expect(capturedArgs).not.toContain(LEAK);
+  expect(await snapshot(state.root)).toEqual(before);
+});
+
+test("audit --advise resolves saved profile, --engine without --model, --model alone, and missing engine", async () => {
+  const state = await securityFixture();
+  await Bun.write(
+    join(state.runtime, "engine.yaml"),
+    "engine: claude\nmodel: claude-sonnet-4-6\nposture: quality\nrisk: standard\nconfiguredAt: 2026-12-12T00:00:00.000Z\n",
+  );
+  const stubs = await makeStubBin({
+    claude: { reply: '{"actions":[{"title":"From claude","do":"Act","why":"Reason","basis":["F1"]}]}', capture: true },
+    codex: { reply: '{"actions":[{"title":"From codex","do":"Act","why":"Reason","basis":["F1"]}]}', capture: true },
+  });
+
+  // Saved profile
+  const savedRun = cli(state, ["--advise"], stubs.binDir);
+  expect(savedRun.exitCode).toBe(0);
+  expect(savedRun.stdout.toString()).toContain("claude-sonnet-4-6");
+  expect(await Bun.file(stubs.logs.claude).text()).toContain("claude-sonnet-4-6");
+
+  // --engine claude without --model reuses the saved claude profile's model
+  const sameEngineRun = cli(state, ["--advise", "--engine", "claude"], stubs.binDir);
+  expect(sameEngineRun.exitCode).toBe(0);
+  expect(sameEngineRun.stdout.toString()).toContain("claude-sonnet-4-6");
+  expect(await Bun.file(stubs.logs.claude).text()).toContain("claude-sonnet-4-6");
+
+  // --engine codex without --model ignores claude's saved model and uses CLI default
+  const overrideRun = cli(state, ["--advise", "--engine", "codex"], stubs.binDir);
+  expect(overrideRun.exitCode).toBe(0);
+  expect(overrideRun.stdout.toString()).toContain("codex");
+  expect(overrideRun.stdout.toString()).toContain("CLI default");
+  expect(await Bun.file(stubs.logs.codex).text()).not.toContain("--model");
+
+  // --model alone without saved profile uses first available engine (codex) with that model
+  const cleanState = await securityFixture();
+  const modelOnlyRun = cli(cleanState, ["--advise", "--model", "o3-mini"], stubs.binDir);
+  expect(modelOnlyRun.exitCode).toBe(0);
+  expect(modelOnlyRun.stdout.toString()).toContain("codex");
+  expect(modelOnlyRun.stdout.toString()).toContain("o3-mini");
+  expect(await Bun.file(stubs.logs.codex).text()).toContain("o3-mini");
+
+  // No engine available on PATH
+  const noEngine = cli(cleanState, ["--advise"], "");
+  expect(noEngine.exitCode).toBe(1);
+  expect(noEngine.stdout.toString()).toBe("");
+  expect(noEngine.stderr.toString()).toContain("codex, claude, gemini");
+});
+
+test("audit --advise --json prints audit object plus one added advice field and nothing else on stdout", async () => {
+  const state = await securityFixture();
+  const runtimeSecret = ["ghp", "jsonsecretreply0123456789abcdef"].join("_");
+  const stubs = await makeStubBin({
+    codex: {
+      reply: `\`\`\`json\n${JSON.stringify({
+        actions: [{ title: `Rotate ${runtimeSecret}`, do: "Use env var", why: "Prevents leaks", basis: ["F1"] }],
+      })}\n\`\`\``,
+    },
+  });
+  const before = await snapshot(state.root);
+
+  const plain = cli(state, ["--json"]);
+  const advised = cli(state, ["--advise", "--json"], stubs.binDir);
+  expect(advised.stderr.toString()).toBe("");
+  expect(advised.exitCode).toBe(0);
+  expect(advised.stdout.toString()).not.toContain(runtimeSecret);
+  expect(advised.stdout.toString()).not.toContain(LEAK);
+
+  const plainObj = JSON.parse(plain.stdout.toString());
+  const advisedObj = JSON.parse(advised.stdout.toString());
+  const { advice, ...rest } = advisedObj;
+  expect(rest).toEqual(plainObj);
+  expect(advice).toMatchObject({
+    readOnly: true,
+    applied: false,
+    engine: "codex",
+    model: "CLI default",
+    droppedActions: 0,
+    actions: [
+      { title: "Rotate [REDACTED:github-token]", do: "Use env var", why: "Prevents leaks", basis: ["F1"] },
+    ],
+  });
+  expect(await snapshot(state.root)).toEqual(before);
+});
+
+test("audit --advise --agent restricts evidence to that agent and handles empty list", async () => {
+  const state = await securityFixture();
+  const stubs = await makeStubBin({
+    codex: { reply: '{"actions":[]}', capture: true },
+  });
+  const res = cli(state, ["--advise", "--agent", "codex"], stubs.binDir);
+  expect(res.stderr.toString()).toBe("");
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout.toString()).toContain("No actions recommended.");
+  const captured = await Bun.file(stubs.logs.codex).text();
+  expect(captured).toContain('"codex"');
+  expect(captured).not.toContain('"claude-code"');
+});
+
+test("audit --advise prints duplicate cap notice when more than 30 duplicate groups exist", async () => {
+  const state = await fixture();
+  const sections = Array.from({ length: 32 }, (_, i) =>
+    `## Section ${i + 1}\n\nRepeated rule number ${i + 1} with enough normalized bytes to exceed the minimum section length threshold cleanly.\n`,
+  ).join("\n");
+  await Bun.write(join(state.home, ".claude", "CLAUDE.md"), sections);
+  await Bun.write(join(state.project, "CLAUDE.md"), sections);
+  const stubs = await makeStubBin({
+    codex: { reply: '{"actions":[{"title":"Deduplicate","do":"Remove copies","why":"Saves tokens","basis":["D1"]}]}' },
+  });
+
+  const res = cli(state, ["--advise", "--agent", "claude-code"], stubs.binDir);
+  expect(res.stderr.toString()).toBe("");
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout.toString()).toContain("30 of 32 duplicate groups sent");
+});
+
+test("audit --advise exits 1 with message on stderr and nothing on stdout for malformed reply, engine failure, and timeout", async () => {
+  const state = await securityFixture();
+  const malformedStubs = await makeStubBin({ codex: { reply: "just plain prose without json" } });
+  const failingStubs = await makeStubBin({ codex: { exitCode: 2, stderr: "quota exceeded" } });
+  const slowStubs = await makeStubBin({ codex: { sleepSec: 5, reply: '{"actions":[]}' } });
+
+  const malformed = cli(state, ["--advise"], malformedStubs.binDir);
+  expect(malformed.exitCode).toBe(1);
+  expect(malformed.stdout.toString()).toBe("");
+  expect(malformed.stderr.toString().length).toBeGreaterThan(0);
+
+  const failed = cli(state, ["--advise", "--json"], failingStubs.binDir);
+  expect(failed.exitCode).toBe(1);
+  expect(failed.stdout.toString()).toBe("");
+  expect(failed.stderr.toString()).toContain("quota exceeded");
+
+  const timedOut = cli(state, ["--advise", "--timeout", "0.2"], slowStubs.binDir);
+  expect(timedOut.exitCode).toBe(1);
+  expect(timedOut.stdout.toString()).toBe("");
+  expect(timedOut.stderr.toString().toLowerCase()).toContain("timed out");
 });

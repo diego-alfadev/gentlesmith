@@ -390,4 +390,32 @@ describe("engine per-agent overrides CLI", () => {
       await rm(fx.root, { recursive: true, force: true });
     }
   });
+
+  test("warns before replacing an unreadable profile and its overrides", async () => {
+    const fx = await createCliFixture();
+    const configureDefault = ["configure", "--engine", "codex", "--model", "gpt-5.4-mini", "--posture", "balanced"];
+    try {
+      expect(fx.run(configureDefault).exitCode).toBe(0);
+      expect(fx.run([
+        "configure", "--agent", "codex", "--engine", "codex", "--model", "gpt-5.4", "--posture", "quality",
+      ]).exitCode).toBe(0);
+      const broken = (await readFile(fx.profileFile, "utf8")).replace("posture: quality", "posture: qualty");
+      expect(broken).toContain("qualty");
+      await Bun.write(fx.profileFile, broken);
+
+      const override = fx.run([
+        "configure", "--agent", "opencode", "--engine", "opencode", "--model", "m", "--posture", "balanced",
+      ]);
+      expect(override.exitCode).toBe(1);
+      expect(await readFile(fx.profileFile, "utf8")).toBe(broken);
+
+      const replaced = fx.run(configureDefault);
+      expect(replaced.exitCode).toBe(0);
+      expect(replaced.stderr.toString()).toContain("agent codex posture must be");
+      expect(replaced.stderr.toString()).toContain("will be replaced, including any per-agent overrides");
+      expect(await readFile(fx.profileFile, "utf8")).not.toContain("agents:");
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
+    }
+  });
 });

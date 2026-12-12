@@ -234,7 +234,9 @@ async function loadOptionalEngineProfile(path: string): Promise<EngineProfile | 
   // Default reconfiguration overwrites an unreadable profile (used by browse.ts recovery).
   try {
     return await loadEngineProfile(path);
-  } catch {
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`Warning: ${message}\nThe saved profile will be replaced, including any per-agent overrides.`);
     return undefined;
   }
 }

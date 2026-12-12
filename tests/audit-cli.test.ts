@@ -526,7 +526,7 @@ test("audit --advise routes each agent to its own engine, rejects cross-call ids
   expect(out).toContain("opencode");
   expect(out).toContain("CLI default");
   expect(out).toContain("nothing was written or applied");
-  expect(out).toContain("Redacted before sending to the engine:");
+  expect(out).toContain("Redacted before sending to the engine: 1 secret value (github-token 1)");
   expect(out).toContain("Dropped 1 invalid action");
   expect(out).toContain("managed by gentle-ai and must not be edited by hand");
   expect(out).not.toContain("Cross-call citation");
@@ -685,11 +685,12 @@ test("audit --advise --agent restricts evidence to that agent and handles empty 
   expect(await Bun.file(stubs.callCounts.claude).exists()).toBe(false);
 });
 
-test("audit --advise caps duplicates per request so across-agent duplicates still reach the default engine", async () => {
+test("audit --advise caps duplicates per request so across-agent duplicates still reach the default engine and D# matches audit.duplicates index", async () => {
   const state = await fixture();
-  const sections = Array.from({ length: 32 }, (_, i) =>
-    `## Section ${i + 1}\n\nRepeated rule number ${i + 1} with enough normalized bytes to exceed the minimum section length threshold cleanly.\n`,
-  ).join("\n");
+  const sections = Array.from({ length: 32 }, (_, i) => {
+    const extra = i === 31 ? " Extra repeated words so the last section wins the token cap and keeps its original audit index." : "";
+    return `## Section ${i + 1}\n\nRepeated rule number ${i + 1} with enough normalized bytes to exceed the minimum section length threshold cleanly.${extra}\n`;
+  }).join("\n");
   const sharedSection = "## Shared Cross Agent Rule\n\nA rule duplicated between Claude and Codex with enough bytes to pass the minimum threshold cleanly.\n";
   await mkdir(join(state.home, ".claude", "rules"), { recursive: true });
   await Bun.write(join(state.home, ".claude", "rules", "a.md"), sections);
@@ -698,11 +699,11 @@ test("audit --advise caps duplicates per request so across-agent duplicates stil
   await mkdir(join(state.home, ".codex"), { recursive: true });
   await Bun.write(join(state.home, ".codex", "AGENTS.md"), sharedSection);
 
-  // ~/.claude/CLAUDE.md loads before ~/.claude/rules/*.md, so D1 is the across-agents duplicate
-  // and D2..D31 are Claude's 30 capped same-agent duplicates.
+  // D1 is the across-agents duplicate; Section 32 is the 33rd entry in audit.duplicates (D33),
+  // so citing D33 resolves directly to parsed.duplicates[32] even though only 30 Claude groups are sent.
   const stubs = await makeStubBin({
     claude: {
-      reply: '{"actions":[{"title":"Deduplicate Claude","do":"Remove copies","why":"Saves tokens","basis":["D2"]}]}',
+      reply: '{"actions":[{"title":"Deduplicate Claude","do":"Remove copies","why":"Saves tokens","basis":["D33"]}]}',
       capture: true,
     },
     codex: {
@@ -711,13 +712,16 @@ test("audit --advise caps duplicates per request so across-agent duplicates stil
     },
   });
 
-  const res = cli(state, ["--advise"], stubs.binDir);
+  const res = cli(state, ["--advise", "--json"], stubs.binDir);
   expect(res.stderr.toString()).toBe("");
   expect(res.exitCode).toBe(0);
-  const out = res.stdout.toString();
-  expect(out).toContain("30 of 32 duplicate groups sent");
-  expect(out).toContain("Deduplicate Claude");
-  expect(out).toContain("Align shared rule");
+  const parsed = JSON.parse(res.stdout.toString());
+  expect(parsed.advice.calls[0].duplicatesSent).toBe(30);
+  expect(parsed.advice.calls[0].duplicatesTotal).toBe(32);
+  const claudeAction = parsed.advice.actions.find((a: { engine: string }) => a.engine === "claude");
+  expect(claudeAction?.basis).toEqual(["D33"]);
+  expect(parsed.duplicates[32]).toMatchObject({ kind: "section", heading: "Section 32" });
+  expect(parsed.advice.actions.find((a: { engine: string }) => a.engine === "codex")?.basis).toEqual(["D1"]);
   expect(await Bun.file(stubs.logs.codex).text()).toContain("Shared Cross Agent Rule");
 });
 

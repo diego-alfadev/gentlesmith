@@ -210,9 +210,9 @@ test("evidence assigns unique F1..Fn and D1..Dm in audit order and caps duplicat
   expect(claudeCall.evidence.duplicates[0].id).toBe("D1");
   expect((claudeCall.evidence.duplicates[0] as SectionDuplicate).heading).toBe("dup-0");
   expect(claudeCall.evidence.duplicates[24].id).toBe("D25");
-  expect(claudeCall.evidence.duplicates[25].id).toBe("D26");
+  expect(claudeCall.evidence.duplicates[25].id).toBe("D31");
   expect((claudeCall.evidence.duplicates[25] as SectionDuplicate).heading).toBe("high-0");
-  expect(claudeCall.evidence.duplicates[29].id).toBe("D30");
+  expect(claudeCall.evidence.duplicates[29].id).toBe("D35");
   expect((claudeCall.evidence.duplicates[29] as SectionDuplicate).heading).toBe("high-4");
   const high0 = claudeCall.evidence.duplicates[25] as SectionDuplicate & { id: string };
   expect(high0.occurrences.map((o) => o.owner)).toEqual(["gentle-ai", "user"]);
@@ -225,8 +225,8 @@ test("evidence assigns unique F1..Fn and D1..Dm in audit order and caps duplicat
   expect(codexCall.evidence.findings.map((f) => [f.id, f.code])).toEqual([["F2", "second"]]);
   expect(codexCall.evidence.duplicatesTotal).toBe(2);
   expect(codexCall.evidence.duplicates.map((d) => [d.id, (d as SectionDuplicate).heading])).toEqual([
-    ["D31", "across-1"],
-    ["D32", "across-2"],
+    ["D36", "across-1"],
+    ["D37", "across-2"],
   ]);
 
   // Merging both requests via --engine keeps both evidence sets and their caps (30 + 2 = 32 of 37)
@@ -252,7 +252,7 @@ test("prompt marks evidence as data not instructions and keeps context non-citab
   expect(prompt).toContain('"D1"');
   expect(prompt).toContain('"sessionStartTokens"');
   expect(prompt).toContain('"ownership"');
-  expect(prompt).toContain('"owner": "user"');
+  expect(prompt).toContain('"owner":"user"');
 });
 
 test("parses fenced JSON with surrounding prose and accepts empty actions list", () => {
@@ -650,6 +650,42 @@ test("runAuditAdvice runs calls concurrently, enforces per-call basis ids, ranks
   ]);
   expect(advice.actions[2].do).toBe("Fix now");
   expect(advice.actions[2].why).toBe("Stops [REDACTED:github-token]");
+});
+
+test("runAuditAdvice counts secrets already redacted by buildAudit alongside second-pass redactions", async () => {
+  const audit = makeAudit({
+    agents: [makeAgent("claude-code")],
+    findings: [
+      makeFinding({
+        agent: "claude-code",
+        path: "/fake/home/.claude/settings.json",
+        message: "hook Stop runs: notify --token [REDACTED:github-token]",
+      }),
+      makeFinding({
+        agent: "claude-code",
+        path: "/fake/home/.claude/other.json",
+        message: `raw fallback token ${FAKE_SK}`,
+      }),
+    ],
+  });
+  const claude = fakeEngine(
+    "claude",
+    '{"actions":[{"title":"Tighten hook","do":"Remove token","why":"Avoids secret exposure","basis":["F1"]}]}',
+  );
+
+  const { advice } = await runAuditAdvice(audit, {
+    homeDir: "/fake/home",
+    getEngine: engineRegistry({ claude }),
+  });
+
+  expect(advice.calls[0].redactions.secrets).toEqual({
+    "github-token": 1,
+    "openai-key": 1,
+  });
+  expect(advice.redactions.secrets).toEqual({
+    "github-token": 1,
+    "openai-key": 1,
+  });
 });
 
 test("runAuditAdvice reports one failing call while returning the rest, and rejects when all fail", async () => {

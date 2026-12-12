@@ -1,5 +1,6 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { evaluateAntigravityPluginEnablement } from "../domain/load-rules";
 
 export type CapabilityKind = "mcp" | "plugin" | "hook" | "agent" | "config";
 
@@ -78,10 +79,49 @@ async function collectGeminiCapabilities(homeDir: string, capabilities: Capabili
   for (const path of paths) {
     const json = await readJsonObject(path, warnings);
     if (!json) continue;
-    const mcpServers = objectAt(json, "mcpServers");
-    for (const id of Object.keys(mcpServers ?? {})) {
-      capabilities.push({ id, kind: "mcp", target: "gemini", sourcePath: path, status: "detected" });
+    collectGeminiMcpServers(json, path, capabilities);
+  }
+
+  const configPath = join(homeDir, ".gemini", "config", "config.json");
+  const config = await readJsonObject(configPath, warnings);
+  const pluginsDir = join(homeDir, ".gemini", "config", "plugins");
+  let entries;
+  try {
+    entries = await readdir(pluginsDir, { withFileTypes: true });
+  } catch (err) {
+    if (!isNotFound(err)) warnings.push(`could not inspect ${pluginsDir}: ${errorMessage(err)}`);
+    return;
+  }
+
+  for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+    const pluginDir = join(pluginsDir, entry.name);
+    if (!(await isDirectoryEntry(entry, pluginDir))) continue;
+    const manifest = await readJsonObject(join(pluginDir, "plugin.json"), warnings);
+    if (!evaluateAntigravityPluginEnablement(entry.name, manifest, config).enabled) continue;
+    const mcpPath = join(pluginDir, "mcp_config.json");
+    const mcpJson = await readJsonObject(mcpPath, warnings);
+    if (mcpJson) collectGeminiMcpServers(mcpJson, mcpPath, capabilities);
+  }
+}
+
+function collectGeminiMcpServers(json: Record<string, unknown>, sourcePath: string, capabilities: CapabilityCandidate[]): void {
+  const mcpServers = objectAt(json, "mcpServers");
+  for (const [id, server] of Object.entries(mcpServers ?? {})) {
+    if (server && typeof server === "object" && !Array.isArray(server)) {
+      const record = server as Record<string, unknown>;
+      if (record.disabled === true || record.enabled === false) continue;
     }
+    capabilities.push({ id, kind: "mcp", target: "gemini", sourcePath, status: "detected" });
+  }
+}
+
+async function isDirectoryEntry(entry: { isDirectory(): boolean; isSymbolicLink(): boolean }, path: string): Promise<boolean> {
+  if (entry.isDirectory()) return true;
+  if (!entry.isSymbolicLink()) return false;
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
   }
 }
 

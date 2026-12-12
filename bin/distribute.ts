@@ -739,6 +739,7 @@ Recommended flow:
                                                 preview one ownership-safe migration
   gentlesmith coach rollback --transaction <id> preview restoration from a migration backup
   gentlesmith engine configure                choose the agent/model used by assisted operations
+  gentlesmith engine configure --agent <id>   save a different engine/model for one agent
   gentlesmith import [name]                   draft a neutral modular profile
   gentlesmith export --profile <draft>        review/share the profile package
   gentlesmith sync --target <target>          preview a target render
@@ -769,6 +770,10 @@ Primary:
   gentlesmith coach migrate      preview/apply one reviewed migration with backup
   gentlesmith coach rollback     preview/apply a verified migration rollback
   gentlesmith engine status      show the configured assistant engine/model
+  gentlesmith engine configure [--agent <id>]
+                                 set the default assistant, or one agent's override
+  gentlesmith engine clear [--agent <id>]
+                                 clear the saved assistant, or one agent's override
   gentlesmith import [name]      create a draft from the safest scanned source
     --ownership-override <claim-id>@<sha256> --override-reason <reason>
                                 explicit audited exception for generated sources

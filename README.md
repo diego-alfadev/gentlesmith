@@ -135,13 +135,17 @@ Choose an engine or model when cost/quality matters:
 
 ```bash
 gentlesmith engine configure
+gentlesmith engine configure --agent claude-code --engine claude --model <model> --posture quality
 gentlesmith engine status
+gentlesmith engine clear --agent claude-code
 gentlesmith coach assess --engine codex
 gentlesmith coach assess --engine codex --model <model>
 gentlesmith coach assess --from <failed-bundle> --engine gemini --timeout 180
 ```
 
 Assisted operations require an explicit model, either through flags or the saved engine profile in `~/.gentlesmith/engine.yaml`. Gentlesmith never treats an unknown implicit model as an auditable assessment engine. `audit --advise` is the exception: without a configured model it uses the CLI's own default and says so. Economical profiles remain available, but are marked `low-confidence` and stay proposal-only.
+
+The saved profile can also hold one override per agent (`claude-code`, `codex`, `opencode`), added with `engine configure --agent <id>` once a default exists. Changing the default keeps the overrides; `engine clear` without `--agent` removes everything. Both commands reject options they do not know.
 
 Offline operations such as scan, browse, inspect, validate, render, preview, import, and export do not require an installed generation engine.
 

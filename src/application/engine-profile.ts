@@ -1,11 +1,19 @@
+import type { AgentId } from "../domain/load-rules";
 import type { EngineId } from "./generation-engine";
 
 export const ENGINE_POSTURES = ["quality", "balanced", "economical", "custom"] as const;
+export const ENGINE_PROFILE_AGENTS = ["claude-code", "codex", "opencode"] as const satisfies readonly AgentId[];
 
 export type EnginePosture = (typeof ENGINE_POSTURES)[number];
 export type EngineRisk = "standard" | "low-confidence";
 export type AssistedTask = "bounded-generation" | "harness-assessment";
 export type AssistedTaskReview = "standard" | "strong";
+
+export interface AgentEngineOverride {
+  engine: EngineId;
+  model: string;
+  posture: EnginePosture;
+}
 
 export interface EngineProfile {
   engine: EngineId;
@@ -13,6 +21,11 @@ export interface EngineProfile {
   posture: EnginePosture;
   risk: EngineRisk;
   configuredAt: string;
+  agents?: Partial<Record<AgentId, AgentEngineOverride>>;
+}
+
+export function isAgentId(value: unknown): value is AgentId {
+  return typeof value === "string" && ENGINE_PROFILE_AGENTS.includes(value as AgentId);
 }
 
 export interface GenerationSelection {
@@ -78,16 +91,79 @@ export function createEngineProfile(input: {
   model: string;
   posture: EnginePosture;
   configuredAt?: string;
+  agents?: Partial<Record<AgentId, AgentEngineOverride>>;
 }): EngineProfile {
   const model = input.model.trim();
   if (!model) throw new Error("Engine profiles require an explicit model.");
+  const agents = normalizeAgentOverrides(input.agents);
   return {
     engine: input.engine,
     model,
     posture: input.posture,
     risk: engineRiskForPosture(input.posture),
     configuredAt: input.configuredAt ?? new Date().toISOString(),
+    ...(agents ? { agents } : {}),
   };
+}
+
+export function setAgentEngineOverride(
+  profile: EngineProfile,
+  agent: AgentId,
+  override: AgentEngineOverride,
+): EngineProfile {
+  return createEngineProfile({
+    engine: profile.engine,
+    model: profile.model,
+    posture: profile.posture,
+    configuredAt: profile.configuredAt,
+    agents: {
+      ...profile.agents,
+      [agent]: override,
+    },
+  });
+}
+
+export function removeAgentEngineOverride(
+  profile: EngineProfile,
+  agent: AgentId,
+): EngineProfile {
+  if (!profile.agents?.[agent]) return profile;
+  const remaining = { ...profile.agents };
+  delete remaining[agent];
+  return createEngineProfile({
+    engine: profile.engine,
+    model: profile.model,
+    posture: profile.posture,
+    configuredAt: profile.configuredAt,
+    agents: remaining,
+  });
+}
+
+function normalizeAgentOverrides(
+  overrides: Partial<Record<AgentId, AgentEngineOverride>> | undefined,
+): Partial<Record<AgentId, AgentEngineOverride>> | undefined {
+  if (!overrides) return undefined;
+  const normalized: Partial<Record<AgentId, AgentEngineOverride>> = {};
+  for (const [agent, entry] of Object.entries(overrides)) {
+    if (entry === undefined) continue;
+    if (!isAgentId(agent)) {
+      throw new Error(`Unknown agent: ${agent}. Use one of: ${ENGINE_PROFILE_AGENTS.join(", ")}.`);
+    }
+    const model = entry.model.trim();
+    if (!model) {
+      throw new Error(`Agent override for ${agent} requires an explicit model.`);
+    }
+    normalized[agent] = {
+      engine: entry.engine,
+      model,
+      posture: entry.posture,
+    };
+  }
+  const ordered: Partial<Record<AgentId, AgentEngineOverride>> = {};
+  for (const agent of ENGINE_PROFILE_AGENTS) {
+    if (normalized[agent]) ordered[agent] = normalized[agent];
+  }
+  return Object.keys(ordered).length > 0 ? ordered : undefined;
 }
 
 export function resolveGenerationSelection(input: {

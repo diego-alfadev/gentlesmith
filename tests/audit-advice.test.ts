@@ -1,54 +1,70 @@
 import { expect, test } from "bun:test";
-import { AUDIT_SCHEMA, type AuditFinding, type AuditResult } from "../src/application/audit";
+import { AUDIT_SCHEMA, type AuditAgent, type AuditFinding, type AuditResult } from "../src/application/audit";
 import {
-  buildAuditAdviceEvidence,
   buildAuditAdvicePrompt,
   CLI_DEFAULT_MODEL_LABEL,
   GENTLE_AI_MANAGED_NOTE,
   parseAndRankAuditAdvice,
+  planAuditAdviceCalls,
   resolveAuditAdviceSelection,
   runAuditAdvice,
   sanitizeAdviceText,
+  type AuditAdviceEvidence,
 } from "../src/application/audit-advice";
 import { createEngineProfile } from "../src/application/engine-profile";
-import type { EngineGeneration, GenerationEngine, GenerationOptions } from "../src/application/generation-engine";
+import type {
+  EngineGeneration,
+  EngineId,
+  GenerationEngine,
+  GenerationOptions,
+} from "../src/application/generation-engine";
 import type { DuplicateGroup, SectionDuplicate } from "../src/domain/duplicates";
+import type { AgentId } from "../src/domain/load-rules";
 import { TOKEN_ESTIMATE } from "../src/domain/token-cost";
 
 const FAKE_GH = ["ghp", "abcdefghijklmnopqrstuvwxyz0123456789"].join("_");
 const FAKE_SK = ["sk", "testsecretvalue0123456789abcdef"].join("-");
+
+const AGENT_LABELS: Record<AgentId, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  opencode: "OpenCode",
+};
+
+function makeAgent(id: AgentId, overrides: Partial<AuditAgent> = {}): AuditAgent {
+  return {
+    id,
+    label: AGENT_LABELS[id],
+    configHome: `/tmp/home/.${id}`,
+    configHomeSource: "default",
+    projectRoot: "/tmp/proj",
+    ownership: { user: 100, "gentle-ai": 200, gentlesmith: 50, synaptic: 0, unknown: 0 },
+    findingCounts: { high: 1, warning: 0, info: 0 },
+    cost: {
+      sessionStartBytes: 350,
+      sessionStartTokens: 100,
+      onUseBytes: 70,
+      onUseTokens: 20,
+      byOwner: {
+        user: { bytes: 100, tokens: 29 },
+        "gentle-ai": { bytes: 200, tokens: 58 },
+        gentlesmith: { bytes: 50, tokens: 15 },
+        synaptic: { bytes: 0, tokens: 0 },
+        unknown: { bytes: 0, tokens: 0 },
+      },
+      mcpToolSchemas: "not_measured",
+    },
+    duplicateCounts: { sections: 0, mcpServers: 0, skills: 0, acrossAgents: 0, repeatedBytes: 0, repeatedTokens: 0 },
+    ...overrides,
+  };
+}
 
 function makeAudit(overrides: Partial<AuditResult> = {}): AuditResult {
   return {
     schema: AUDIT_SCHEMA,
     rulesCheckedAt: "2026-12-06",
     tokenEstimate: TOKEN_ESTIMATE,
-    agents: [
-      {
-        id: "claude-code",
-        label: "Claude Code",
-        configHome: "/tmp/home/.claude",
-        configHomeSource: "default",
-        projectRoot: "/tmp/proj",
-        ownership: { user: 100, "gentle-ai": 200, gentlesmith: 50, synaptic: 0, unknown: 0 },
-        findingCounts: { high: 1, warning: 1, info: 1 },
-        cost: {
-          sessionStartBytes: 350,
-          sessionStartTokens: 100,
-          onUseBytes: 70,
-          onUseTokens: 20,
-          byOwner: {
-            user: { bytes: 100, tokens: 29 },
-            "gentle-ai": { bytes: 200, tokens: 58 },
-            gentlesmith: { bytes: 50, tokens: 15 },
-            synaptic: { bytes: 0, tokens: 0 },
-            unknown: { bytes: 0, tokens: 0 },
-          },
-          mcpToolSchemas: "not_measured",
-        },
-        duplicateCounts: { sections: 1, mcpServers: 0, skills: 0, acrossAgents: 0, repeatedBytes: 350, repeatedTokens: 100 },
-      },
-    ],
+    agents: [makeAgent("claude-code")],
     entries: [],
     findings: [],
     duplicates: [],
@@ -86,14 +102,40 @@ function makeSectionDuplicate(overrides: Partial<SectionDuplicate> = {}): Sectio
   };
 }
 
+function makeAcrossDuplicate(overrides: Partial<SectionDuplicate> = {}): SectionDuplicate {
+  return {
+    kind: "section",
+    scope: "across-agents",
+    agents: ["claude-code", "codex"],
+    heading: "Shared Rules",
+    bytes: 350,
+    repeatedBytes: 350,
+    repeatedTokens: 120,
+    occurrences: [
+      { agent: "claude-code", path: "/tmp/home/.claude/CLAUDE.md", startLine: 1, endLine: 10, owner: "user" },
+      { agent: "codex", path: "/tmp/home/.codex/AGENTS.md", startLine: 1, endLine: 10, owner: "user" },
+    ],
+    ...overrides,
+  };
+}
+
+type FakeEngine = GenerationEngine & { calls: Array<{ prompt: string; options?: GenerationOptions }> };
+
 function fakeEngine(
+  id: EngineId,
   reply: string | ((prompt: string, options?: GenerationOptions) => Promise<EngineGeneration> | EngineGeneration),
   overrides: Partial<GenerationEngine> = {},
-): GenerationEngine & { calls: Array<{ prompt: string; options?: GenerationOptions }> } {
+): FakeEngine {
+  const labels: Record<EngineId, string> = {
+    codex: "Codex",
+    claude: "Claude Code",
+    gemini: "Gemini CLI",
+    opencode: "OpenCode",
+  };
   const calls: Array<{ prompt: string; options?: GenerationOptions }> = [];
   return {
-    id: "codex",
-    label: "Codex",
+    id,
+    label: labels[id],
     available: () => true,
     calls,
     generate: async (prompt, options) => {
@@ -105,15 +147,24 @@ function fakeEngine(
   };
 }
 
-test("evidence assigns F1..Fn and D1..Dm in audit order and caps duplicates at 30 by repeatedTokens desc then audit order", () => {
+function engineRegistry(engines: Partial<Record<EngineId, FakeEngine>>): (id: EngineId) => GenerationEngine {
+  return (id) => engines[id] ?? fakeEngine(id, '{"actions":[]}', { available: () => false });
+}
+
+function singleCallEvidence(audit: AuditResult): AuditAdviceEvidence {
+  const plan = planAuditAdviceCalls(audit, { explicitEngine: "codex", availableEngines: ["codex"] });
+  return plan.calls[0]?.evidence ?? plan.allEvidence;
+}
+
+test("evidence assigns unique F1..Fn and D1..Dm in audit order and caps duplicates at 30 per request", () => {
   const findings = [
-    makeFinding({ code: "first", severity: "info" }),
-    makeFinding({ code: "second", severity: "high" }),
+    makeFinding({ agent: "claude-code", code: "first", severity: "info" }),
+    makeFinding({ agent: "codex", code: "second", severity: "high" }),
   ];
   const duplicates: DuplicateGroup[] = [];
-  // 0: section with 50 tokens
+  // 0: claude section with 50 tokens
   duplicates.push(makeSectionDuplicate({ heading: "dup-0", repeatedTokens: 50 }));
-  // 1..29: 29 mcp duplicates (0 repeatedTokens)
+  // 1..29: 29 claude mcp duplicates (0 repeatedTokens)
   for (let i = 1; i <= 29; i++) {
     duplicates.push({
       kind: "mcp-server",
@@ -127,7 +178,7 @@ test("evidence assigns F1..Fn and D1..Dm in audit order and caps duplicates at 3
       ],
     });
   }
-  // 30..34: 5 sections with high repeatedTokens (500..100)
+  // 30..34: 5 claude sections with high repeatedTokens (500..100)
   for (let i = 0; i < 5; i++) {
     duplicates.push(makeSectionDuplicate({
       heading: `high-${i}`,
@@ -138,42 +189,60 @@ test("evidence assigns F1..Fn and D1..Dm in audit order and caps duplicates at 3
       ],
     }));
   }
+  // 35..36: 2 across-agent duplicates with low repeatedTokens — must NOT be crowded out by claude's 35
+  duplicates.push(makeAcrossDuplicate({ heading: "across-1", repeatedTokens: 10 }));
+  duplicates.push(makeAcrossDuplicate({ heading: "across-2", repeatedTokens: 5 }));
 
-  const evidence = buildAuditAdviceEvidence(makeAudit({ findings, duplicates }));
-  expect(evidence.findings.map((f) => [f.id, f.code])).toEqual([
-    ["F1", "first"],
-    ["F2", "second"],
-  ]);
-  expect(evidence.duplicatesTotal).toBe(35);
-  expect(evidence.duplicates).toHaveLength(30);
-  // Selected: index 0 (50 tok), indices 1..24 (0 tok, lowest audit order), indices 30..34 (500..100 tok).
-  // Assigned D1..D30 in audit order!
-  expect(evidence.duplicates[0].id).toBe("D1");
-  expect((evidence.duplicates[0] as SectionDuplicate).heading).toBe("dup-0");
-  expect(evidence.duplicates[1].id).toBe("D2");
-  expect(evidence.duplicates[1].kind === "mcp-server" && evidence.duplicates[1].names[0]).toBe("mcp-1");
-  expect(evidence.duplicates[24].id).toBe("D25");
-  expect(evidence.duplicates[24].kind === "mcp-server" && evidence.duplicates[24].names[0]).toBe("mcp-24");
-  expect(evidence.duplicates[25].id).toBe("D26");
-  expect((evidence.duplicates[25] as SectionDuplicate).heading).toBe("high-0");
-  expect(evidence.duplicates[29].id).toBe("D30");
-  expect((evidence.duplicates[29] as SectionDuplicate).heading).toBe("high-4");
-  // Section duplicates carry the owner of each occurrence.
-  const high0 = evidence.duplicates[25] as SectionDuplicate & { id: string };
+  const plan = planAuditAdviceCalls(
+    makeAudit({ agents: [makeAgent("claude-code"), makeAgent("codex")], findings, duplicates }),
+    { availableEngines: ["claude", "codex"] },
+  );
+
+  expect(plan.calls).toHaveLength(2);
+  // Call 0: claude-code -> claude
+  const claudeCall = plan.calls[0];
+  expect(claudeCall.engine).toBe("claude");
+  expect(claudeCall.agents).toEqual(["claude-code"]);
+  expect(claudeCall.acrossAgents).toBe(false);
+  expect(claudeCall.evidence.findings.map((f) => [f.id, f.code])).toEqual([["F1", "first"]]);
+  expect(claudeCall.evidence.duplicatesTotal).toBe(35);
+  expect(claudeCall.evidence.duplicates).toHaveLength(30);
+  expect(claudeCall.evidence.duplicates[0].id).toBe("D1");
+  expect((claudeCall.evidence.duplicates[0] as SectionDuplicate).heading).toBe("dup-0");
+  expect(claudeCall.evidence.duplicates[24].id).toBe("D25");
+  expect(claudeCall.evidence.duplicates[25].id).toBe("D26");
+  expect((claudeCall.evidence.duplicates[25] as SectionDuplicate).heading).toBe("high-0");
+  expect(claudeCall.evidence.duplicates[29].id).toBe("D30");
+  expect((claudeCall.evidence.duplicates[29] as SectionDuplicate).heading).toBe("high-4");
+  const high0 = claudeCall.evidence.duplicates[25] as SectionDuplicate & { id: string };
   expect(high0.occurrences.map((o) => o.owner)).toEqual(["gentle-ai", "user"]);
 
-  // Per-agent totals go along as non-citable context.
-  expect(evidence.context.agents).toEqual([
-    expect.objectContaining({
-      id: "claude-code",
-      sessionStartTokens: 100,
-      ownership: { user: 100, "gentle-ai": 200, gentlesmith: 50, synaptic: 0, unknown: 0 },
-    }),
+  // Call 1: codex + across-agents merged on codex (default engine)
+  const codexCall = plan.calls[1];
+  expect(codexCall.engine).toBe("codex");
+  expect(codexCall.agents).toEqual(["codex"]);
+  expect(codexCall.acrossAgents).toBe(true);
+  expect(codexCall.evidence.findings.map((f) => [f.id, f.code])).toEqual([["F2", "second"]]);
+  expect(codexCall.evidence.duplicatesTotal).toBe(2);
+  expect(codexCall.evidence.duplicates.map((d) => [d.id, (d as SectionDuplicate).heading])).toEqual([
+    ["D31", "across-1"],
+    ["D32", "across-2"],
   ]);
+
+  // Merging both requests via --engine keeps both evidence sets and their caps (30 + 2 = 32 of 37)
+  const forcedPlan = planAuditAdviceCalls(
+    makeAudit({ agents: [makeAgent("claude-code"), makeAgent("codex")], findings, duplicates }),
+    { explicitEngine: "gemini", availableEngines: ["gemini"] },
+  );
+  expect(forcedPlan.calls).toHaveLength(1);
+  expect(forcedPlan.calls[0].agents).toEqual(["claude-code", "codex"]);
+  expect(forcedPlan.calls[0].acrossAgents).toBe(true);
+  expect(forcedPlan.calls[0].evidence.duplicates).toHaveLength(32);
+  expect(forcedPlan.calls[0].evidence.duplicatesTotal).toBe(37);
 });
 
 test("prompt marks evidence as data not instructions and keeps context non-citable", () => {
-  const evidence = buildAuditAdviceEvidence(makeAudit({
+  const evidence = singleCallEvidence(makeAudit({
     findings: [makeFinding()],
     duplicates: [makeSectionDuplicate()],
   }));
@@ -187,7 +256,7 @@ test("prompt marks evidence as data not instructions and keeps context non-citab
 });
 
 test("parses fenced JSON with surrounding prose and accepts empty actions list", () => {
-  const evidence = buildAuditAdviceEvidence(makeAudit({ findings: [makeFinding()] }));
+  const evidence = singleCallEvidence(makeAudit({ findings: [makeFinding()] }));
   const fenced = [
     "Here is the review (ignoring {note}):",
     "```json",
@@ -199,19 +268,25 @@ test("parses fenced JSON with surrounding prose and accepts empty actions list",
     "```",
     "Done.",
   ].join("\n");
-  const parsed = parseAndRankAuditAdvice(fenced, evidence);
+  const parsed = parseAndRankAuditAdvice(fenced, evidence, "claude");
   expect(parsed.droppedActions).toBe(0);
   expect(parsed.actions).toEqual([
-    { title: "Tighten permissions", do: "Change defaultMode", why: "Avoids unprompted execution", basis: ["F1"] },
+    {
+      title: "Tighten permissions",
+      do: "Change defaultMode",
+      why: "Avoids unprompted execution",
+      basis: ["F1"],
+      engine: "claude",
+    },
   ]);
 
-  const empty = parseAndRankAuditAdvice('{"actions": []}', evidence);
+  const empty = parseAndRankAuditAdvice('{"actions": []}', evidence, "claude");
   expect(empty.actions).toEqual([]);
   expect(empty.droppedActions).toBe(0);
 });
 
 test("drops actions with invented basis ids, empty basis, or missing/empty required text and counts them", () => {
-  const evidence = buildAuditAdviceEvidence(makeAudit({ findings: [makeFinding()] }));
+  const evidence = singleCallEvidence(makeAudit({ findings: [makeFinding()] }));
   const raw = JSON.stringify({
     actions: [
       { title: "Valid", do: "Do it", why: "Because", basis: ["F1"] },
@@ -222,18 +297,18 @@ test("drops actions with invented basis ids, empty basis, or missing/empty requi
       { title: "No why", do: "Do it", why: "", basis: ["F1"] },
     ],
   });
-  const parsed = parseAndRankAuditAdvice(raw, evidence);
+  const parsed = parseAndRankAuditAdvice(raw, evidence, "codex");
   expect(parsed.actions).toHaveLength(1);
   expect(parsed.actions[0].title).toBe("Valid");
   expect(parsed.droppedActions).toBe(5);
 });
 
 test("throws on malformed answer or missing actions array", () => {
-  const evidence = buildAuditAdviceEvidence(makeAudit({ findings: [makeFinding()] }));
-  expect(() => parseAndRankAuditAdvice("not json at all", evidence)).toThrow();
-  expect(() => parseAndRankAuditAdvice('{"items": []}', evidence)).toThrow();
-  expect(() => parseAndRankAuditAdvice('{"actions": "none"}', evidence)).toThrow();
-  expect(() => parseAndRankAuditAdvice("[1, 2, 3]", evidence)).toThrow();
+  const evidence = singleCallEvidence(makeAudit({ findings: [makeFinding()] }));
+  expect(() => parseAndRankAuditAdvice("not json at all", evidence, "codex")).toThrow();
+  expect(() => parseAndRankAuditAdvice('{"items": []}', evidence, "codex")).toThrow();
+  expect(() => parseAndRankAuditAdvice('{"actions": "none"}', evidence, "codex")).toThrow();
+  expect(() => parseAndRankAuditAdvice("[1, 2, 3]", evidence, "codex")).toThrow();
 });
 
 test("ranks deterministically by severity, distinct duplicate repeatedTokens sum, then engine order, and cuts to 5", () => {
@@ -247,21 +322,21 @@ test("ranks deterministically by severity, distinct duplicate repeatedTokens sum
     makeSectionDuplicate({ heading: "d2", repeatedTokens: 250 }),
     makeSectionDuplicate({ heading: "d3", repeatedTokens: 400 }),
   ];
-  const evidence = buildAuditAdviceEvidence(makeAudit({ findings, duplicates }));
+  const evidence = singleCallEvidence(makeAudit({ findings, duplicates }));
 
   const raw = JSON.stringify({
     actions: [
-      { title: "info-only", do: "d", why: "w", basis: ["F1"] },                                 // rank 0, tok 0, order 0 -> 7th (cut)
-      { title: "dup-100-first", do: "d", why: "w", basis: ["D1", "D1"] },                       // rank 0, distinct tok 100, order 1 -> 6th (cut)
-      { title: "dup-250", do: "d", why: "w", basis: ["D2"] },                                   // rank 0, tok 250, order 2 -> 5th
-      { title: "warn-low-tok", do: "d", why: "w", basis: ["F2", "D1"] },                        // rank 1, tok 100, order 3 -> 4th
-      { title: "warn-high-tok", do: "d", why: "w", basis: ["F2", "D2"] },                       // rank 1, tok 250, order 4 -> 3rd
-      { title: "high-second", do: "d", why: "w", basis: ["F3"] },                               // rank 2, tok 0, order 5 -> 2nd
-      { title: "high-with-dup", do: "d", why: "w", basis: ["F1", "F3", "D1", "D3"] },           // rank 2, tok 500, order 6 -> 1st
+      { title: "info-only", do: "d", why: "w", basis: ["F1"] },
+      { title: "dup-100-first", do: "d", why: "w", basis: ["D1", "D1"] },
+      { title: "dup-250", do: "d", why: "w", basis: ["D2"] },
+      { title: "warn-low-tok", do: "d", why: "w", basis: ["F2", "D1"] },
+      { title: "warn-high-tok", do: "d", why: "w", basis: ["F2", "D2"] },
+      { title: "high-second", do: "d", why: "w", basis: ["F3"] },
+      { title: "high-with-dup", do: "d", why: "w", basis: ["F1", "F3", "D1", "D3"] },
     ],
   });
 
-  const parsed = parseAndRankAuditAdvice(raw, evidence);
+  const parsed = parseAndRankAuditAdvice(raw, evidence, "codex");
   expect(parsed.droppedActions).toBe(0);
   expect(parsed.actions.map((a) => a.title)).toEqual([
     "high-with-dup",
@@ -290,14 +365,14 @@ test("attaches fixed gentle-ai note only when a cited duplicate has a gentle-ai 
       ],
     }),
   ];
-  const evidence = buildAuditAdviceEvidence(makeAudit({ duplicates }));
+  const evidence = singleCallEvidence(makeAudit({ duplicates }));
   const raw = JSON.stringify({
     actions: [
       { title: "Managed dup", do: "Inspect source", why: "Repeated", basis: ["D1"] },
       { title: "User dup", do: "Merge files", why: "Repeated", basis: ["D2"] },
     ],
   });
-  const parsed = parseAndRankAuditAdvice(raw, evidence);
+  const parsed = parseAndRankAuditAdvice(raw, evidence, "claude");
   expect(parsed.actions[0].note).toBe(GENTLE_AI_MANAGED_NOTE);
   expect(parsed.actions[1].note).toBeUndefined();
 });
@@ -315,11 +390,10 @@ test("sanitizes secrets, ANSI sequences, control characters, and collapses to on
   expect(clean).toContain("[REDACTED:openai-key]");
 });
 
-test("selection follows explicit flags > saved profile > first available of codex, claude, gemini and refuses opencode", () => {
+test("default engine selection allows explicit or saved opencode while keeping automatic order codex, claude, gemini", () => {
   const savedClaude = createEngineProfile({ engine: "claude", model: "claude-sonnet-4-6", posture: "quality" });
   const savedOpencode = createEngineProfile({ engine: "opencode", model: "openai/gpt-5", posture: "balanced" });
 
-  // Nothing configured -> first available of codex, claude, gemini with CLI default model (undefined)
   expect(resolveAuditAdviceSelection({ availableEngines: ["gemini", "claude"] })).toEqual({
     engine: "claude",
     model: undefined,
@@ -330,15 +404,11 @@ test("selection follows explicit flags > saved profile > first available of code
     model: undefined,
     source: "default",
   });
-
-  // Saved profile without flags
   expect(resolveAuditAdviceSelection({ profile: savedClaude, availableEngines: ["codex"] })).toEqual({
     engine: "claude",
     model: "claude-sonnet-4-6",
     source: "profile",
   });
-
-  // --engine X without --model uses saved profile model when for X, else CLI default
   expect(resolveAuditAdviceSelection({ explicitEngine: "claude", profile: savedClaude, availableEngines: [] })).toEqual({
     engine: "claude",
     model: "claude-sonnet-4-6",
@@ -349,8 +419,6 @@ test("selection follows explicit flags > saved profile > first available of code
     model: undefined,
     source: "explicit",
   });
-
-  // --model alone uses saved profile engine, else first available
   expect(resolveAuditAdviceSelection({ explicitModel: "opus", profile: savedClaude, availableEngines: ["codex"] })).toEqual({
     engine: "claude",
     model: "opus",
@@ -362,53 +430,307 @@ test("selection follows explicit flags > saved profile > first available of code
     source: "explicit",
   });
 
-  // Explicit flags override even a saved opencode profile
-  expect(resolveAuditAdviceSelection({ explicitEngine: "gemini", profile: savedOpencode, availableEngines: [] })).toEqual({
-    engine: "gemini",
+  // OpenCode now works when explicit or saved in profile
+  expect(resolveAuditAdviceSelection({ explicitEngine: "opencode", availableEngines: ["opencode"] })).toEqual({
+    engine: "opencode",
     model: undefined,
     source: "explicit",
   });
+  expect(resolveAuditAdviceSelection({ explicitEngine: "opencode", profile: savedOpencode, availableEngines: [] })).toEqual({
+    engine: "opencode",
+    model: "openai/gpt-5",
+    source: "explicit",
+  });
+  expect(resolveAuditAdviceSelection({ profile: savedOpencode, availableEngines: ["codex"] })).toEqual({
+    engine: "opencode",
+    model: "openai/gpt-5",
+    source: "profile",
+  });
 
-  // Refuses opencode via explicit flag or saved profile
-  expect(() => resolveAuditAdviceSelection({ explicitEngine: "opencode", availableEngines: ["opencode"] })).toThrow(/opencode/i);
-  expect(() => resolveAuditAdviceSelection({ profile: savedOpencode, availableEngines: ["codex"] })).toThrow(/opencode/i);
-  expect(() => resolveAuditAdviceSelection({ explicitModel: "m", profile: savedOpencode, availableEngines: ["codex"] })).toThrow(/opencode/i);
-
-  // No engine available when unconfigured
-  expect(() => resolveAuditAdviceSelection({ availableEngines: [] })).toThrow(/codex, claude, gemini/i);
-  expect(() => resolveAuditAdviceSelection({ availableEngines: ["opencode"] })).toThrow(/codex, claude, gemini/i);
+  // Automatic default order stays codex, claude, gemini -> undefined when only opencode or none is available
+  expect(resolveAuditAdviceSelection({ availableEngines: [] })).toBeUndefined();
+  expect(resolveAuditAdviceSelection({ availableEngines: ["opencode"] })).toBeUndefined();
 });
 
-test("runAuditAdvice redacts prompt through generateAgentProposal, sanitizes reply, and reports CLI default model", async () => {
-  const audit = makeAudit({
-    findings: [makeFinding({ path: `/fake/home/.claude/settings.json`, message: `leaked ${FAKE_GH}` })],
-  });
-  const engine = fakeEngine(JSON.stringify({
-    actions: [
-      {
-        title: `\x1b[33mFix ${FAKE_SK}\x1b[0m`,
-        do: "Move token to env\nline 2",
-        why: `Stops ${FAKE_GH} leak`,
-        basis: ["F1"],
-      },
+test("routing sends each agent to its own CLI, respects overrides, falls back when missing, and merges same engine+model", () => {
+  const fullAudit = makeAudit({
+    agents: [makeAgent("claude-code"), makeAgent("codex"), makeAgent("opencode")],
+    findings: [
+      makeFinding({ agent: "claude-code", code: "c1" }),
+      makeFinding({ agent: "codex", code: "x1" }),
+      makeFinding({ agent: "opencode", code: "o1" }),
     ],
-  }));
+    duplicates: [makeAcrossDuplicate()],
+  });
 
-  const { advice } = await runAuditAdvice(audit, engine, { homeDir: "/fake/home", selectionSource: "default" });
-  expect(engine.calls).toHaveLength(1);
-  // Prompt sent to engine was redacted via generateAgentProposal
-  expect(engine.calls[0].prompt).not.toContain(FAKE_GH);
-  expect(engine.calls[0].prompt).not.toContain("/fake/home");
-  expect(engine.calls[0].options?.model).toBeUndefined();
+  // 1. All 3 CLIs available, no profile -> claude-code->claude, codex+across->codex (merged), opencode->opencode
+  const defaultPlan = planAuditAdviceCalls(fullAudit, { availableEngines: ["claude", "codex", "opencode"] });
+  expect(defaultPlan.calls.map((c) => ({ engine: c.engine, model: c.model, agents: c.agents, across: c.acrossAgents }))).toEqual([
+    { engine: "claude", model: undefined, agents: ["claude-code"], across: false },
+    { engine: "codex", model: undefined, agents: ["codex"], across: true },
+    { engine: "opencode", model: undefined, agents: ["opencode"], across: false },
+  ]);
+
+  // 2. Saved profile with per-agent override: codex -> gemini/gemini-2.5-pro, default -> claude/sonnet
+  // claude-code gets saved profile model (claude/sonnet) and merges with across-agents (claude/sonnet)!
+  const profileWithOverride = createEngineProfile({
+    engine: "claude",
+    model: "claude-sonnet-4-6",
+    posture: "quality",
+    agents: {
+      codex: { engine: "gemini", model: "gemini-2.5-pro", posture: "quality" },
+    },
+  });
+  const overridePlan = planAuditAdviceCalls(fullAudit, {
+    profile: profileWithOverride,
+    availableEngines: ["claude", "codex", "gemini", "opencode"],
+  });
+  expect(overridePlan.calls.map((c) => ({ engine: c.engine, model: c.model, agents: c.agents, across: c.acrossAgents }))).toEqual([
+    { engine: "claude", model: "claude-sonnet-4-6", agents: ["claude-code"], across: true },
+    { engine: "gemini", model: "gemini-2.5-pro", agents: ["codex"], across: false },
+    { engine: "opencode", model: undefined, agents: ["opencode"], across: false },
+  ]);
+
+  // 3. Fallback when claude and opencode are missing on PATH -> all merge onto default codex with fallback records
+  const fallbackPlan = planAuditAdviceCalls(fullAudit, { availableEngines: ["codex"] });
+  expect(fallbackPlan.calls).toHaveLength(1);
+  expect(fallbackPlan.calls[0].engine).toBe("codex");
+  expect(fallbackPlan.calls[0].agents).toEqual(["claude-code", "codex", "opencode"]);
+  expect(fallbackPlan.calls[0].acrossAgents).toBe(true);
+  expect(fallbackPlan.calls[0].fallbacks.map((f) => [f.agent, f.preferredEngine, f.fallbackEngine])).toEqual([
+    ["claude-code", "claude", "codex"],
+    ["opencode", "opencode", "codex"],
+  ]);
+
+  // 4. --model without --engine applies only to default engine (gemini in saved profile), not other engines or overrides
+  const geminiProfile = createEngineProfile({
+    engine: "gemini",
+    model: "gemini-2.5-pro",
+    posture: "quality",
+    agents: {
+      "claude-code": { engine: "claude", model: "claude-haiku-4-5", posture: "economical" },
+    },
+  });
+  const modelOnlyPlan = planAuditAdviceCalls(fullAudit, {
+    explicitModel: "gemini-2.5-flash",
+    profile: geminiProfile,
+    availableEngines: ["claude", "codex", "gemini", "opencode"],
+  });
+  expect(modelOnlyPlan.calls.map((c) => ({ engine: c.engine, model: c.model, agents: c.agents, across: c.acrossAgents }))).toEqual([
+    { engine: "claude", model: "claude-haiku-4-5", agents: ["claude-code"], across: false },
+    { engine: "codex", model: undefined, agents: ["codex"], across: false },
+    { engine: "opencode", model: undefined, agents: ["opencode"], across: false },
+    { engine: "gemini", model: "gemini-2.5-flash", agents: [], across: true },
+  ]);
+
+  // 5. --engine forces everything to one engine
+  const forcedPlan = planAuditAdviceCalls(fullAudit, {
+    explicitEngine: "opencode",
+    profile: geminiProfile,
+    availableEngines: ["claude", "codex", "gemini", "opencode"],
+  });
+  expect(forcedPlan.calls).toHaveLength(1);
+  expect(forcedPlan.calls[0].engine).toBe("opencode");
+  expect(forcedPlan.calls[0].model).toBeUndefined();
+  expect(forcedPlan.calls[0].agents).toEqual(["claude-code", "codex", "opencode"]);
+  expect(forcedPlan.calls[0].acrossAgents).toBe(true);
+
+  // 6. No default engine available (only opencode on PATH): opencode still runs, others go to unsent
+  const onlyOpencodePlan = planAuditAdviceCalls(fullAudit, { availableEngines: ["opencode"] });
+  expect(onlyOpencodePlan.calls.map((c) => ({ engine: c.engine, agents: c.agents }))).toEqual([
+    { engine: "opencode", agents: ["opencode"] },
+  ]);
+  expect(onlyOpencodePlan.unsent.map((u) => ({ agents: u.agents, across: u.acrossAgents }))).toEqual([
+    { agents: ["claude-code"], across: false },
+    { agents: ["codex"], across: false },
+    { agents: [], across: true },
+  ]);
+});
+
+test("runAuditAdvice runs calls concurrently, enforces per-call basis ids, ranks across calls, passes denyTools, and redacts", async () => {
+  const audit = makeAudit({
+    agents: [makeAgent("claude-code"), makeAgent("codex"), makeAgent("opencode")],
+    findings: [
+      makeFinding({ agent: "claude-code", severity: "warning", path: "/fake/home/.claude/settings.json", message: `warn ${FAKE_GH}` }),
+      makeFinding({ agent: "codex", severity: "warning", code: "x-warn" }),
+      makeFinding({ agent: "opencode", severity: "high", code: "o-high" }),
+    ],
+    duplicates: [
+      makeAcrossDuplicate({ repeatedTokens: 200 }),
+    ],
+  });
+
+  // Verify concurrency: all 3 calls must enter generate() before any resolves.
+  let entered = 0;
+  let releaseAll!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    releaseAll = resolve;
+  });
+  const enterAndWait = async () => {
+    entered++;
+    if (entered === 3) releaseAll();
+    await barrier;
+  };
+
+  const claude = fakeEngine("claude", async () => {
+    await enterAndWait();
+    return {
+      content: JSON.stringify({
+        actions: [
+          { title: `\x1b[33mClaude warn ${FAKE_SK}\x1b[0m`, do: "Fix\nnow", why: `Stops ${FAKE_GH}`, basis: ["F1"] },
+          // Tries to cite F2 which was sent to codex, NOT claude -> must be dropped!
+          { title: "Cross-call leak", do: "Nope", why: "Invalid", basis: ["F2"] },
+        ],
+      }),
+    };
+  });
+  const codex = fakeEngine("codex", async () => {
+    await enterAndWait();
+    return {
+      content: JSON.stringify({
+        actions: [
+          { title: "Codex warn + dup", do: "Deduplicate", why: "Saves tokens", basis: ["F2", "D1"] },
+          { title: "Codex tie-loser", do: "Act", why: "Tie with claude warn", basis: ["F2"] },
+        ],
+      }),
+    };
+  });
+  const opencode = fakeEngine("opencode", async () => {
+    await enterAndWait();
+    return {
+      content: JSON.stringify({
+        actions: [
+          { title: "OpenCode high", do: "Restrict bash", why: "High severity", basis: ["F3"] },
+        ],
+      }),
+    };
+  });
+
+  const { advice } = await runAuditAdvice(audit, {
+    homeDir: "/fake/home",
+    getEngine: engineRegistry({ claude, codex, opencode }),
+  });
+
+  expect(entered).toBe(3);
+  for (const eng of [claude, codex, opencode]) {
+    expect(eng.calls).toHaveLength(1);
+    expect(eng.calls[0].options?.denyTools).toBe(true);
+  }
+  expect(claude.calls[0].prompt).not.toContain(FAKE_GH);
+  expect(claude.calls[0].prompt).not.toContain("/fake/home");
 
   expect(advice.readOnly).toBe(true);
   expect(advice.applied).toBe(false);
-  expect(advice.engine).toBe("codex");
-  expect(advice.model).toBe(CLI_DEFAULT_MODEL_LABEL);
-  expect(advice.redactions.secrets["github-token"]).toBeGreaterThanOrEqual(1);
-  expect(advice.redactions.homePaths).toBeGreaterThanOrEqual(1);
-  expect(advice.actions).toHaveLength(1);
-  expect(advice.actions[0].title).toBe("Fix [REDACTED:openai-key]");
-  expect(advice.actions[0].do).toBe("Move token to env line 2");
-  expect(advice.actions[0].why).toBe("Stops [REDACTED:github-token] leak");
+  expect(advice.droppedActions).toBe(1);
+  expect(advice.calls).toHaveLength(3);
+  expect(advice.calls[0]).toMatchObject({
+    engine: "claude",
+    label: "Claude Code",
+    model: CLI_DEFAULT_MODEL_LABEL,
+    agents: ["claude-code"],
+    acrossAgents: false,
+    findingsSent: 1,
+    duplicatesSent: 0,
+    duplicatesTotal: 0,
+    droppedActions: 1,
+  });
+  expect(advice.calls[0].redactions.secrets["github-token"]).toBeGreaterThanOrEqual(1);
+  expect(advice.calls[0].redactions.homePaths).toBeGreaterThanOrEqual(1);
+
+  // Ranking across calls:
+  // 1. OpenCode high (severity 2)
+  // 2. Codex warn + dup (severity 1, 200 tokens)
+  // 3. Claude warn (severity 1, 0 tokens, callOrder 0)
+  // 4. Codex tie-loser (severity 1, 0 tokens, callOrder 1)
+  expect(advice.actions.map((a) => [a.engine, a.title])).toEqual([
+    ["opencode", "OpenCode high"],
+    ["codex", "Codex warn + dup"],
+    ["claude", "Claude warn [REDACTED:openai-key]"],
+    ["codex", "Codex tie-loser"],
+  ]);
+  expect(advice.actions[2].do).toBe("Fix now");
+  expect(advice.actions[2].why).toBe("Stops [REDACTED:github-token]");
+});
+
+test("runAuditAdvice reports one failing call while returning the rest, and rejects when all fail", async () => {
+  const audit = makeAudit({
+    agents: [makeAgent("claude-code"), makeAgent("codex")],
+    findings: [
+      makeFinding({ agent: "claude-code", code: "c1" }),
+      makeFinding({ agent: "codex", code: "x1" }),
+    ],
+  });
+
+  const failingClaude = fakeEngine("claude", async () => {
+    throw new Error(`auth failed for ${FAKE_GH}`);
+  });
+  const okCodex = fakeEngine("codex", JSON.stringify({
+    actions: [{ title: "Keep codex", do: "Act", why: "Works", basis: ["F2"] }],
+  }));
+
+  const partial = await runAuditAdvice(audit, {
+    getEngine: engineRegistry({ claude: failingClaude, codex: okCodex }),
+  });
+  expect(partial.advice.actions).toEqual([
+    { title: "Keep codex", do: "Act", why: "Works", basis: ["F2"], engine: "codex" },
+  ]);
+  expect(partial.advice.calls[0].error).toBe("auth failed for [REDACTED:github-token]");
+  expect(partial.advice.calls[1].error).toBeUndefined();
+
+  // Bad JSON answer on one call is also reported while the other succeeds
+  const badJsonClaude = fakeEngine("claude", "not valid json");
+  const partialBadJson = await runAuditAdvice(audit, {
+    getEngine: engineRegistry({ claude: badJsonClaude, codex: okCodex }),
+  });
+  expect(partialBadJson.advice.calls[0].error).toMatch(/JSON/i);
+  expect(partialBadJson.advice.actions).toHaveLength(1);
+
+  // All fail -> rejects with sanitized error
+  const failingCodex = fakeEngine("codex", async () => {
+    throw new Error("timed out");
+  });
+  await expect(runAuditAdvice(audit, {
+    getEngine: engineRegistry({ claude: failingClaude, codex: failingCodex }),
+  })).rejects.toThrow(/\[REDACTED:github-token\].*timed out/);
+});
+
+test("runAuditAdvice calls no engine when there is no evidence and handles no-default-engine partial vs nothing-runnable", async () => {
+  const codex = fakeEngine("codex", '{"actions":[]}');
+  const opencode = fakeEngine("opencode", JSON.stringify({
+    actions: [{ title: "OC fix", do: "Act", why: "Reason", basis: ["F2"] }],
+  }));
+
+  // 1. No evidence at all -> zero calls even if no engine is available
+  const empty = await runAuditAdvice(makeAudit({ agents: [makeAgent("claude-code"), makeAgent("codex")] }), {
+    getEngine: engineRegistry({}),
+  });
+  expect(empty.advice.calls).toEqual([]);
+  expect(empty.advice.actions).toEqual([]);
+  expect(codex.calls).toHaveLength(0);
+
+  // 2. Only opencode available (no default engine): opencode runs, claude-code reported unsent
+  const mixedAudit = makeAudit({
+    agents: [makeAgent("claude-code"), makeAgent("opencode")],
+    findings: [
+      makeFinding({ agent: "claude-code", code: "c1" }),
+      makeFinding({ agent: "opencode", code: "o1" }),
+    ],
+  });
+  const partialNoDefault = await runAuditAdvice(mixedAudit, {
+    getEngine: engineRegistry({ opencode }),
+  });
+  expect(partialNoDefault.advice.calls).toHaveLength(1);
+  expect(partialNoDefault.advice.calls[0].engine).toBe("opencode");
+  expect(partialNoDefault.advice.unsent).toHaveLength(1);
+  expect(partialNoDefault.advice.unsent![0].agents).toEqual(["claude-code"]);
+  expect(partialNoDefault.advice.actions).toHaveLength(1);
+
+  // 3. Nothing runnable at all -> rejects
+  const claudeOnlyAudit = makeAudit({
+    agents: [makeAgent("claude-code")],
+    findings: [makeFinding({ agent: "claude-code", code: "c1" })],
+  });
+  await expect(runAuditAdvice(claudeOnlyAudit, {
+    getEngine: engineRegistry({ opencode }),
+  })).rejects.toThrow(/codex, claude, gemini/i);
 });

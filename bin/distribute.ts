@@ -761,8 +761,9 @@ Primary:
                                 read-only: what each agent loads, from where, in what order,
                                 who owns each block, estimated token cost, security findings
                                 and duplicates; secret values print as [REDACTED:<kind>];
-                                --advise sends the redacted audit to a read-only engine
-                                (codex, claude, or gemini) for up to 5 ranked actions
+                                --advise routes each agent's redacted evidence to its own
+                                read-only engine (or saved override; OpenCode runs with all
+                                tools denied) and merges up to 5 ranked actions
   gentlesmith coach cleanup      plan source/capability cleanup from scan
   gentlesmith coach cleanup --engines         list supported local engines
   gentlesmith coach assess       compare user intent against detected harness state

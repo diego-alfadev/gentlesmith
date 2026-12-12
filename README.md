@@ -145,7 +145,7 @@ gentlesmith coach assess --from <failed-bundle> --engine gemini --timeout 180
 
 Assisted operations require an explicit model, either through flags or the saved engine profile in `~/.gentlesmith/engine.yaml`. Gentlesmith never treats an unknown implicit model as an auditable assessment engine. `audit --advise` is the exception: without a configured model it uses the CLI's own default and says so. Economical profiles remain available, but are marked `low-confidence` and stay proposal-only.
 
-The saved profile can also hold one override per agent (`claude-code`, `codex`, `opencode`), added with `engine configure --agent <id>` once a default exists. Changing the default keeps the overrides; `engine clear` without `--agent` removes everything. Both commands reject options they do not know.
+The saved profile can also hold one override per agent (`claude-code`, `codex`, `opencode`), added with `engine configure --agent <id>` once a default exists; `audit --advise` uses each agent's override when set. Changing the default keeps the overrides; `engine clear` without `--agent` removes everything. Both commands reject options they do not know.
 
 Offline operations such as scan, browse, inspect, validate, render, preview, import, and export do not require an installed generation engine.
 
@@ -219,7 +219,7 @@ Primary:
 | `gentlesmith forge --from-agents <file>` | Modularize existing personal/system agent instructions into Profile v1 |
 | `gentlesmith export --profile <profile>` | Review/share a profile package; add `--public` to enforce public portability |
 | `gentlesmith status [--json]` | Observe current bound desired profile versus live own-region bytes; no writes |
-| `gentlesmith audit [--agent <id>] [--json] [--advise ...]` | Read-only: what each agent loads, who owns each block, what it costs, what is unsafe or duplicated; optional `--advise` asks a read-only engine for up to 5 ranked actions |
+| `gentlesmith audit [--agent <id>] [--json] [--advise ...]` | Read-only: what each agent loads, who owns each block, what it costs, what is unsafe or duplicated; optional `--advise` routes each agent's evidence to a read-only engine and merges up to 5 ranked actions |
 | `gentlesmith v1 preview --profile <manifest> --target <target> --json` | Read-only preview with an exact apply hash |
 | `gentlesmith v1 apply --profile <manifest> --target <target> --preview-hash <hash> --apply` | Apply only the reviewed Profile v1 plan |
 
@@ -250,18 +250,18 @@ Advanced:
 gentlesmith audit                       # every agent, human-readable
 gentlesmith audit --agent codex         # one agent: claude-code, codex or opencode
 gentlesmith audit --json                # schema gentlesmith.audit/v1: agents, entries, findings, duplicates, tokenEstimate
-gentlesmith audit --advise              # up to 5 ranked actions from a read-only engine (codex, claude, or gemini)
+gentlesmith audit --advise              # route each agent to its own read-only engine (or override) and merge up to 5 ranked actions
 gentlesmith audit --advise --engine claude --model <model> --timeout 120
 gentlesmith audit --advise --json       # audit JSON plus one added advice field
 ```
 
-`--advise` sends only the redacted audit evidence (never raw files) to the chosen engine, prints at most 5 deterministically ranked actions citing `F#`/`D#` ids (with duplicate groups capped at 30 by repeated tokens), writes nothing and applies nothing. It discloses the engine, the model (`CLI default` when none was passed) and the redaction counts, and adds a fixed note whenever a cited duplicate includes text owned by `gentle-ai`. The engine is the one you pass, else the saved engine profile, else the first available of `codex`, `claude`, `gemini` with that CLI's own default model. Passing `--engine`, `--model` or `--timeout` without `--advise` exits 1.
+`--advise` splits the redacted audit evidence (never raw files) into one request per agent (findings and same-agent duplicates) plus one for across-agent duplicates, caps duplicate groups at 30 per request by repeated tokens, and runs calls concurrently. Each agent uses its saved override when configured, else its own CLI (`claude-code` → `claude`, `codex` → `codex`, `opencode` → `opencode`, with OpenCode running with every tool denied) using the saved profile's model when it matches that engine or the CLI default; across-agent duplicates and missing CLIs fall back to the default engine (explicit flags > saved profile > first available of `codex`, `claude`, `gemini`). An explicit `--engine` sends everything to that engine; `--model` without `--engine` applies only to the default engine. Requests landing on the same engine and model merge into one call, and empty requests are skipped. Valid actions across all calls (citing only ids sent in that call) are deterministically ranked together and cut to at most 5, each showing which engine proposed it, writing nothing and applying nothing. It discloses every engine called, its model (`CLI default` when none was passed), any fallback, failure, or unsent request, and the redaction counts, and adds a fixed note whenever a cited duplicate includes text owned by `gentle-ai`. Passing `--engine`, `--model` or `--timeout` without `--advise` exits 1.
 
 Unknown options and agents exit 1. A config that cannot be parsed is reported as a finding; the audit still exits 0.
 
 Secret values never print. Every displayed string, paths and marker ids included, has them replaced with `[REDACTED:<kind>]`, and model advice text also has ANSI/control characters removed before printing. Detection covers known token shapes (`sk-`, `gh*_`, `AKIA`, private keys, bearer tokens, credentials in URLs) and `KEY=value` assignments to secret-named keys; other shapes are not recognized.
 
-Not evaluated yet: Codex hooks, OpenCode per-agent permission overrides and the `permissions` array, and Claude Code's `deny`/`ask` rules, per-project `allowedTools` and managed settings. For `--advise`, per-agent engine routing and read-only OpenCode execution are not implemented yet (`--engine opencode` and saved OpenCode profiles are currently refused).
+Not evaluated yet: Codex hooks, OpenCode per-agent permission overrides and the `permissions` array, and Claude Code's `deny`/`ask` rules, per-project `allowedTools` and managed settings.
 
 ## Installed targets
 

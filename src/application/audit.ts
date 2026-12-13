@@ -20,6 +20,7 @@ import { mcpServerDefinitions } from "../domain/mcp-servers";
 import { redactSecrets } from "../domain/secret-detection";
 import { agentCost, entryCost, frontmatterEagerBytes, TOKEN_ESTIMATE, type AgentCost, type EntryCost } from "../domain/token-cost";
 import { buildLoadMap } from "./load-map";
+import type { GentleAiUpdateAudit } from "./gentle-ai-update-audit";
 
 export const AUDIT_SCHEMA = "gentlesmith.audit/v1";
 
@@ -56,6 +57,7 @@ export interface AuditResult {
   entries: AuditEntry[];
   findings: AuditFinding[];
   duplicates: DuplicateGroup[];
+  gentleAiUpdate?: GentleAiUpdateAudit;
 }
 
 // ~/.claude.json also holds per-project history: it is not scanned as text, and its MCP
@@ -90,12 +92,49 @@ export function buildAudit(context: LoadContext, fs: AuditFs, options: { agents?
   return redactPathSecrets({ schema: AUDIT_SCHEMA, rulesCheckedAt: map.rulesCheckedAt, tokenEstimate: TOKEN_ESTIMATE, agents, entries, findings, duplicates });
 }
 
+export function attachGentleAiUpdateAudit(result: AuditResult, gentleAiUpdate?: GentleAiUpdateAudit): AuditResult {
+  if (!gentleAiUpdate) return result;
+  return redactPathSecrets({ ...result, gentleAiUpdate });
+}
+
 /** Runs last: file identity, dedupe and lookups need the real paths. Only secret values are
  * replaced, so a path without one, home prefix included, prints exactly as on disk. Block ids
  * come from marker text the user wrote, so they get the same treatment. */
 function redactPathSecrets(result: AuditResult): AuditResult {
   const hide = (text: string) => redactSecrets(text, { homeDir: "" }).text;
   const hideOptional = <T extends string | null | undefined>(text: T): T => (typeof text === "string" ? hide(text) : text) as T;
+  const hideUpdate = (update: GentleAiUpdateAudit): GentleAiUpdateAudit => ({
+    ...update,
+    state: {
+      ...update.state,
+      path: hide(update.state.path),
+      ...(update.state.installedAgents ? { installedAgents: update.state.installedAgents.map(hide) } : {}),
+    },
+    ...(update.recentTransition ? {
+      recentTransition: {
+        ...update.recentTransition,
+        backupId: hide(update.recentTransition.backupId),
+      },
+    } : {}),
+    ...(update.lastSyncBackup ? {
+      lastSyncBackup: {
+        ...update.lastSyncBackup,
+        backupId: hide(update.lastSyncBackup.backupId),
+      },
+    } : {}),
+    ...(update.baseline ? {
+      baseline: {
+        ...update.baseline,
+        path: hide(update.baseline.path),
+      },
+    } : {}),
+    targets: update.targets.map((target) => ({
+      ...target,
+      destination: hide(target.destination),
+      ...(target.writeBlockedReason ? { writeBlockedReason: hide(target.writeBlockedReason) } : {}),
+    })),
+    notes: update.notes.map(hide),
+  });
   return {
     ...result,
     agents: result.agents.map((agent) => ({ ...agent, configHome: hide(agent.configHome), projectRoot: hideOptional(agent.projectRoot) })),
@@ -108,6 +147,7 @@ function redactPathSecrets(result: AuditResult): AuditResult {
     })),
     findings: result.findings.map((finding) => ({ ...finding, path: hide(finding.path), message: hide(finding.message) })),
     duplicates: result.duplicates.map((group) => ({ ...group, occurrences: group.occurrences.map((item) => ({ ...item, path: hide(item.path) })) }) as DuplicateGroup),
+    ...(result.gentleAiUpdate ? { gentleAiUpdate: hideUpdate(result.gentleAiUpdate) } : {}),
   };
 }
 

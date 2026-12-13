@@ -74,9 +74,9 @@ async function fixture(destinationBytes: string | null, options: Options = {}) {
   const check = (target?: string) => {
     const result = run(["guide", "--check", ...(target ? ["--target", target] : []), "--json"]);
     expect([result.exitCode, result.stderr.toString()]).toEqual([0, ""]);
-    return JSON.parse(result.stdout.toString()) as { schema: string; targets: Array<{ target: string; path: string | null; case: string; reason: string; next: { command: string | null; writes: string } }> };
+    return JSON.parse(result.stdout.toString()) as { schema: string; targets: Array<{ target: string; path: string | null; case: string; reason: string; writeBlockedReason?: string; next: { command: string | null; writes: string } }> };
   };
-  return { root, runtime, home, destination, run, check };
+  return { root, runtime, home, pathDir, destination, run, check };
 }
 
 function json(result: { exitCode: number; stdout: Uint8Array; stderr: Uint8Array }) {
@@ -177,6 +177,37 @@ describe("gentlesmith guide --check", () => {
       const drifted = s.check("claude").targets[0]!;
       expect(drifted.case).toBe("managed-drifted");
       expect(drifted.next.command).toBe(`gentlesmith v1 preview --profile '${adopted.draft.manifest}' --target 'claude'`);
+    }));
+
+  test("managed-in-sync surfaces writeBlockedReason and human warning when gentle-ai would block writes", () =>
+    withFixture(APRIL, {}, async s => {
+      const adopted = json(s.run(["adopt", "--target", "claude", "--json"]));
+      expect(json(s.run(adopted.nextActionJson.replace(/^gentlesmith /, "").split(" ").map((arg: string) => arg.replace(/^'|'$/g, "")))).status).toBe("applied");
+
+      // Install an unsupported gentle-ai 6.0.0 after target is already managed-in-sync.
+      const binary = join(s.root, "Cellar", "gentle-ai", "6.0.0", "bin", "gentle-ai");
+      await mkdir(dirname(binary), { recursive: true });
+      await writeFile(binary, `#!/bin/sh\nprintf executed > ${JSON.stringify(join(s.root, "executed"))}\n`);
+      await chmod(binary, 0o755);
+      await writeFile(join(s.root, "Cellar", "gentle-ai", "6.0.0", "INSTALL_RECEIPT.json"), JSON.stringify({
+        source: { tap: "gentleman-programming/tap", spec: "stable", versions: { stable: "6.0.0" } },
+      }));
+      await mkdir(join(s.home, ".gentle-ai"), { recursive: true });
+      await writeFile(join(s.home, ".gentle-ai", "state.json"), JSON.stringify({ installed_agents: ["claude-code"], persona: "custom" }));
+      await symlink(binary, join(s.pathDir, "gentle-ai"));
+
+      const before = await treeHash(s.root);
+      const report = s.check("claude");
+      expect(report.schema).toBe("gentlesmith.guide-check/v1");
+      const [claude] = report.targets;
+      expect(claude!.case).toBe("managed-in-sync");
+      expect(claude!.writeBlockedReason).toContain("gentle-ai 6.0.0 is not a supported version");
+      expect(claude!.reason).toContain("writes are currently blocked");
+      const text = s.run(["guide", "--check", "--target", "claude"]);
+      expect([text.exitCode, text.stderr.toString()]).toEqual([0, ""]);
+      expect(text.stdout.toString()).toContain("Warning: writes blocked — ");
+      expect(text.stdout.toString()).toContain("6.0.0");
+      expect(await treeHash(s.root)).toBe(before);
     }));
 
   test.each([

@@ -68,6 +68,7 @@ export interface PreparedOwnershipPreflight<Snapshot extends PreflightIdentitySn
 export interface OwnershipPreflightResult<Snapshot extends PreflightIdentitySnapshot> {
   outcome: "allow" | "warn" | "block";
   diagnostics: readonly OwnershipPreflightDiagnostic[];
+  evidence?: readonly OwnershipEvidenceBatch[];
   prepared?: PreparedOwnershipPreflight<Snapshot>;
 }
 
@@ -106,10 +107,11 @@ export async function prepareOwnershipPreflight<
     evidence,
   );
   const outcome = outcomeOf(diagnostics);
-  if (outcome === "block") return { outcome, diagnostics };
+  if (outcome === "block") return { outcome, diagnostics, evidence };
   return {
     outcome,
     diagnostics,
+    evidence,
     prepared: {
       operationId: plan.operationId,
       outcome,

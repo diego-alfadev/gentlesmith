@@ -110,10 +110,33 @@ describe("file-scoped gentle-ai 5.1.0 ownership evidence", () => {
     expect(wholeFileFor(await collect(s, []), s, "claude")).toBe(true);
   });
 
-  test("an unknown release such as 5.2.0 keeps the whole-file claim on every carrier", async () => {
-    const s = await install("5.2.0");
+  test("contract-admitted 5.x releases (5.2.0, 5.3.0) admit claude and agents while codex and gemini keep whole-file claims", async () => {
+    for (const version of ["5.2.0", "5.3.0"]) {
+      const s = await install(version);
+      const batch = await collect(s);
+      expect(batch.state).toBe("verified");
+      expect(wholeFileFor(batch, s, "claude")).toBe(false);
+      expect(regionFor(batch, s, "claude")).toBe(true);
+      expect(wholeFileFor(batch, s, "codex")).toBe(true);
+      expect(wholeFileFor(batch, s, "gemini")).toBe(true);
+      expect(existsSync(s.sentinel)).toBe(false);
+    }
+  });
+
+  test("unlisted non-5.x, 5.0.x, prerelease, and 6.x releases keep whole-file claims on every carrier", async () => {
+    for (const version of ["4.0.0", "4.4.0", "4.5.0", "5.0.0", "5.3.0-rc.1", "6.0.0", "9.9.9"]) {
+      const s = await install(version);
+      const batch = await collect(s);
+      for (const name of ["claude", "codex", "gemini"] as const) expect(wholeFileFor(batch, s, name)).toBe(true);
+    }
+  });
+
+  test("a 5.3.0 claude carrier with malformed gentle-ai markers still fails closed with a whole-file claim", async () => {
+    const s = await install("5.3.0");
+    await writeFile(s.path("claude"), `${HAND_WRITTEN}\n<!-- gentle-ai:engram-protocol -->\nunclosed\n`);
     const batch = await collect(s);
-    for (const name of ["claude", "codex", "gemini"] as const) expect(wholeFileFor(batch, s, name)).toBe(true);
+    expect(wholeFileFor(batch, s, "claude")).toBe(true);
+    expect(batch.diagnostics.some(({ code }) => code === "gentle-ai-regions-malformed")).toBe(true);
   });
 
   test("a 5.1.0 claude carrier with unusable state keeps the whole-file claim", async () => {
@@ -220,13 +243,32 @@ describe("guide --check and v1 preview with a receipt-verified gentle-ai 5.1.0",
     expect(entry.reason).toContain("is corrupt");
   });
 
-  test("an unknown release such as 5.2.0 refuses claude and agents", async () => {
-    const s = await install("5.2.0");
-    await registered(s, { claude: "claude", agents: "agents" });
-    for (const target of ["claude", "agents"]) {
+  test("contract-admitted 5.3.0 admits claude and agents (without openclaw) and refuses codex, gemini, and openclaw-blocked agents", async () => {
+    const s = await install("5.3.0");
+    await registered(s, { claude: "claude", agents: "agents", codex: "codex", gemini: "antigravity" });
+    expect(check(s, "claude").case).toBe("hand-written");
+    expect(check(s, "agents").case).toBe("hand-written");
+    for (const target of ["codex", "gemini"]) {
       const entry = check(s, target);
       expect(entry.case).toBe("refused");
-      expect(entry.reason).toContain("gentle-ai 5.2.0 is not a supported version");
+      expect(entry.reason).toContain("gentle-ai 5.3.0 is not a supported version");
+    }
+    const blocked = await install("5.3.0", ["claude-code", "openclaw"]);
+    await registered(blocked, { claude: "claude", agents: "agents" });
+    expect(check(blocked, "agents").case).toBe("refused");
+    expect(check(blocked, "agents").reason).toContain("openclaw");
+    expect(check(blocked, "claude").case).toBe("hand-written");
+  });
+
+  test("unsupported releases such as 5.0.0 and 6.0.0 refuse claude and agents", async () => {
+    for (const version of ["5.0.0", "6.0.0"]) {
+      const s = await install(version);
+      await registered(s, { claude: "claude", agents: "agents" });
+      for (const target of ["claude", "agents"]) {
+        const entry = check(s, target);
+        expect(entry.case).toBe("refused");
+        expect(entry.reason).toContain(`gentle-ai ${version} is not a supported version`);
+      }
     }
   });
 
@@ -236,32 +278,162 @@ describe("guide --check and v1 preview with a receipt-verified gentle-ai 5.1.0",
     expect(check(s, "claude").case).toBe("hand-written");
   });
 
-  async function previewClaude(version: string) {
+  async function previewTarget(version: string, target: Name = "claude", agent = target === "gemini" ? "antigravity" : target) {
     const s = await install(version);
     const bundle = join(s.root, "bundle");
     await mkdir(bundle);
     const profile = join(bundle, "gentlesmith.profile.yaml");
-    await writeFile(profile, "schemaVersion: 1\nname: sample\nartifacts: []\ntargets:\n  claude:\n    adapter: markdown-managed-block\n");
+    await writeFile(profile, `schemaVersion: 1\nname: sample\nartifacts: []\ntargets:\n  ${target}:\n    adapter: markdown-managed-block\n`);
     await mkdir(join(s.runtime, "targets"), { recursive: true });
-    await createTargetDefinition(s.runtime, "claude", Buffer.from([
-      "agent: claude", "profile: old", `destination: ${JSON.stringify(s.path("claude"))}`, "mode: managed-block", "enabled: true", "",
+    await createTargetDefinition(s.runtime, target, Buffer.from([
+      `agent: ${agent}`, "profile: old", `destination: ${JSON.stringify(s.path(target))}`, "mode: managed-block", "enabled: true", "",
     ].join("\n")));
-    const before = await readFile(s.path("claude"));
-    const result = run(s, ["v1", "preview", "--profile", profile, "--target", "claude", "--json"]);
-    expect(await readFile(s.path("claude"))).toEqual(before);
+    const before = await readFile(s.path(target));
+    const jsonResult = run(s, ["v1", "preview", "--profile", profile, "--target", target, "--json"]);
+    const textResult = run(s, ["v1", "preview", "--profile", profile, "--target", target]);
+    expect(await readFile(s.path(target))).toEqual(before);
     expect(existsSync(s.sentinel)).toBe(false);
-    return JSON.parse(result.stdout.toString()) as { conflicts: string[]; changes: unknown[] };
+    return {
+      s,
+      text: textResult.stdout.toString(),
+      report: JSON.parse(jsonResult.stdout.toString()) as {
+        conflicts: string[];
+        conflictDetails?: Array<{ code: string; provider?: string; version?: string; carrierPath?: string; reason: string; nextAction: string }>;
+        changes: unknown[];
+        previewHash?: string;
+      },
+    };
   }
 
-  test("v1 preview of ~/.claude/CLAUDE.md plans a change under 5.1.0", async () => {
-    const report = await previewClaude("5.1.0");
-    expect(report.conflicts).toEqual([]);
-    expect(report.changes.length).toBeGreaterThan(0);
+  test("v1 preview of ~/.claude/CLAUDE.md plans a change under 5.1.0 and after upgrading to 5.3.0", async () => {
+    for (const version of ["5.1.0", "5.3.0"]) {
+      const { report } = await previewTarget(version, "claude");
+      expect(report.conflicts).toEqual([]);
+      expect(report.changes.length).toBeGreaterThan(0);
+      expect(report.previewHash).toMatch(/^[a-f0-9]{64}$/);
+    }
   });
 
-  test("v1 preview of ~/.claude/CLAUDE.md still blocks the whole file under 5.2.0", async () => {
-    const report = await previewClaude("5.2.0");
-    expect(report.changes).toEqual([]);
-    expect(report.conflicts.join(" ")).toContain("whole-file-intersection");
+  test("v1 preview blocks with human-readable explanation and structured details on 6.0.0 and on codex under 5.3.0", async () => {
+    const unsupported = await previewTarget("6.0.0", "claude");
+    expect(unsupported.report.changes).toEqual([]);
+    expect(unsupported.report.conflicts[0]).toContain("whole-file-intersection");
+    expect(unsupported.report.conflicts[0]).toContain("6.0.0");
+    expect(unsupported.report.conflicts[0]).toContain(unsupported.s.path("claude"));
+    expect(unsupported.report.conflictDetails?.[0]).toMatchObject({
+      code: "whole-file-intersection",
+      provider: "local:gentle-ai",
+      version: "6.0.0",
+      carrierPath: unsupported.s.path("claude"),
+    });
+    expect(unsupported.text).toContain("6.0.0");
+    expect(unsupported.text).toContain(unsupported.s.path("claude"));
+
+    const codex530 = await previewTarget("5.3.0", "codex");
+    expect(codex530.report.changes).toEqual([]);
+    expect(codex530.report.conflicts[0]).toContain("whole-file-intersection");
+    expect(codex530.report.conflicts[0]).toContain("5.3.0");
+    expect(codex530.report.conflicts[0]).toContain(codex530.s.path("codex"));
+    expect(codex530.report.conflictDetails?.[0]).toMatchObject({
+      code: "whole-file-intersection",
+      provider: "local:gentle-ai",
+      version: "5.3.0",
+      carrierPath: codex530.s.path("codex"),
+    });
+  });
+
+  test("status, guide --check, and v1 preview agree across 5.3.0 upgrade, 6.0.0 block, corrupt state, and codex 5.3.0", async () => {
+    // 1. Adopt and apply claude under 5.1.0, then upgrade gentle-ai binary/receipt to 5.3.0.
+    const s = await install("5.1.0");
+    await registered(s, { claude: "claude", codex: "codex" });
+    const adoptedRes = run(s, ["adopt", "--target", "claude", "--json"]);
+    expect([adoptedRes.exitCode, adoptedRes.stderr.toString()]).toEqual([0, ""]);
+    const adopted = JSON.parse(adoptedRes.stdout.toString());
+    const applyArgs = (adopted.nextActionJson as string).replace(/^gentlesmith /, "").split(" ").map((arg) => arg.replace(/^'|'$/g, ""));
+    expect(run(s, applyArgs).exitCode).toBe(0);
+
+    // Upgrade PATH launcher from 5.1.0 -> 5.3.0 (0 bytes changed in CLAUDE.md).
+    const swapVersion = async (nextVersion: string) => {
+      const versionRoot = join(s.root, "Cellar", "gentle-ai", nextVersion);
+      const binary = join(versionRoot, "bin", "gentle-ai");
+      await mkdir(dirname(binary), { recursive: true });
+      await writeFile(binary, `#!/bin/sh\nprintf executed > ${JSON.stringify(s.sentinel)}\n`);
+      await chmod(binary, 0o755);
+      await writeFile(join(versionRoot, "INSTALL_RECEIPT.json"), JSON.stringify({
+        source: { tap: "gentleman-programming/tap", spec: "stable", versions: { stable: nextVersion } },
+      }));
+      await rm(join(s.pathDir, "gentle-ai"));
+      await symlink(binary, join(s.pathDir, "gentle-ai"));
+    };
+
+    const runJson = (args: string[]) => {
+      const res = run(s, args);
+      expect([res.exitCode, res.stderr.toString()]).toEqual([0, ""]);
+      return JSON.parse(res.stdout.toString());
+    };
+
+    await swapVersion("5.3.0");
+    const status530 = runJson(["status", "--json"]).targets.find((t: { name: string }) => t.name === "claude");
+    const guide530 = runJson(["guide", "--check", "--target", "claude", "--json"]).targets[0];
+    const preview530 = runJson(["v1", "preview", "--profile", adopted.draft.manifest, "--target", "claude", "--json"]);
+    expect(status530.syncState).toBe("in-sync");
+    expect(status530.warnings).toEqual([]);
+    expect(status530.writeBlockedReason).toBeUndefined();
+    expect(guide530.case).toBe("managed-in-sync");
+    expect(guide530.writeBlockedReason).toBeUndefined();
+    expect(preview530.conflicts).toEqual([]);
+    expect(preview530.previewHash).toMatch(/^[a-f0-9]{64}$/);
+
+    // 2. Upgrade to unsupported 6.0.0: all 3 agree writes are blocked and report 6.0.0 + carrier path.
+    await swapVersion("6.0.0");
+    const status600 = runJson(["status", "--json"]).targets.find((t: { name: string }) => t.name === "claude");
+    const guide600 = runJson(["guide", "--check", "--target", "claude", "--json"]).targets[0];
+    const preview600 = runJson(["v1", "preview", "--profile", adopted.draft.manifest, "--target", "claude", "--json"]);
+    expect(status600.syncState).toBe("in-sync");
+    expect(status600.writeBlockedReason).toContain("6.0.0");
+    expect(status600.writeBlockedReason).toContain(s.path("claude"));
+    expect(guide600.case).toBe("managed-in-sync");
+    expect(guide600.writeBlockedReason).toContain("6.0.0");
+    expect(guide600.writeBlockedReason).toContain(s.path("claude"));
+    expect(preview600.conflicts[0]).toContain("whole-file-intersection");
+    expect(preview600.conflicts[0]).toContain("6.0.0");
+    expect(preview600.conflicts[0]).toContain(s.path("claude"));
+
+    // 3. Back to 5.3.0 with corrupt state.json: all 3 agree writes are blocked and explain state.json.
+    await swapVersion("5.3.0");
+    await writeFile(join(s.home, ".gentle-ai", "state.json"), "{corrupt");
+    const statusCorrupt = runJson(["status", "--json"]).targets.find((t: { name: string }) => t.name === "claude");
+    const guideCorrupt = runJson(["guide", "--check", "--target", "claude", "--json"]).targets[0];
+    const previewCorrupt = runJson(["v1", "preview", "--profile", adopted.draft.manifest, "--target", "claude", "--json"]);
+    expect(statusCorrupt.writeBlockedReason).toContain("state.json");
+    expect(guideCorrupt.writeBlockedReason).toContain("state.json");
+    expect(previewCorrupt.conflicts[0]).toContain("whole-file-intersection");
+    expect(previewCorrupt.conflicts[0]).toContain("state.json");
+    expect(existsSync(s.sentinel)).toBe(false);
+  });
+
+  test("status, guide --check, and v1 preview agree on lowercase ~/.codex/agents.md when active persona claims whole-file ownership", async () => {
+    const s = await install("4.3.1", ["codex"]);
+    await writeFile(join(s.home, ".gentle-ai", "state.json"), JSON.stringify({ installed_agents: ["codex"], persona: "gentleman" }));
+    const codexLower = join(s.home, ".codex", "agents.md");
+    const upperInfo = await lstat(s.path("codex"));
+    const lowerInfo = await lstat(codexLower).catch(() => undefined);
+    if (!lowerInfo || lowerInfo.dev !== upperInfo.dev || lowerInfo.ino !== upperInfo.ino) return;
+
+    const bundle = join(s.root, "bundle");
+    await mkdir(bundle);
+    const profile = join(bundle, "gentlesmith.profile.yaml");
+    await writeFile(profile, "schemaVersion: 1\nname: sample\nartifacts: []\ntargets:\n  codex:\n    adapter: markdown-managed-block\n");
+    await mkdir(join(s.runtime, "targets"), { recursive: true });
+    await createTargetDefinition(s.runtime, "codex", Buffer.from([
+      "agent: codex", `profile: ${JSON.stringify(profile)}`, `destination: ${JSON.stringify(codexLower)}`, "mode: prepend", "enabled: true", "",
+    ].join("\n")));
+
+    const status = JSON.parse(run(s, ["status", "--json"]).stdout.toString()).targets[0];
+    const guide = JSON.parse(run(s, ["guide", "--check", "--target", "codex", "--json"]).stdout.toString()).targets[0];
+    const preview = JSON.parse(run(s, ["v1", "preview", "--profile", profile, "--target", "codex", "--json"]).stdout.toString());
+    expect(preview.conflicts[0]).toContain("whole-file-intersection");
+    expect(status.writeBlockedReason).toContain("persona");
+    expect(guide.case === "refused" || Boolean(guide.writeBlockedReason)).toBe(true);
   });
 });

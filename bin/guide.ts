@@ -266,6 +266,7 @@ export async function runGuideCheck(args: string[], check: (target?: string) => 
     write(`\n${visible(entry.target)} -> ${entry.path === null ? "(no destination)" : quoted(entry.path)}`);
     write(`  Case: ${entry.case}`);
     write(`  Why: ${visible(entry.reason)}`);
+    if (entry.writeBlockedReason) write(`  Warning: writes blocked — ${visible(entry.writeBlockedReason)}`);
     write(`  Next: ${entry.next.command === null ? "none" : visible(entry.next.command)}`);
     write(`  Changes: ${visible(entry.next.writes)}`);
     if (entry.later) write(`  Later: ${visible(entry.later)}`);

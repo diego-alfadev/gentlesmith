@@ -20,6 +20,8 @@ import { renderManagedMarkdown } from "../adapters/markdown-managed-block";
 import { createGentleAiVersionObserver } from "../adapters/gentle-ai-version-observer";
 import {
   createLocalManagerOwnershipEvidenceProviders,
+  explainGentleAiPreflightBlock,
+  formatOwnershipPreflightBlock,
   parseGentleAiState,
   type GentleAiVersionObservation,
 } from "../adapters/local-manager-ownership-evidence";
@@ -1154,7 +1156,16 @@ async function authorizeSynthesizedMigration(
     const blocks = prepared.diagnostics
       .filter(({ severity }) => severity === "block")
       .map(({ code }) => code);
-    throw new Error(`ownership preflight blocked: ${blocks.join(", ")}`);
+    const explanation = explainGentleAiPreflightBlock({
+      blockCodes: blocks,
+      diagnostics: prepared.diagnostics,
+      evidence: prepared.evidence,
+      carrierPath: sourcePath,
+      home: input.homeDir,
+      supportedGentleAiVersions: SUPPORTED_GENTLE_AI_VERSIONS,
+      fileScopedGentleAiVersions: FILE_SCOPED_GENTLE_AI_VERSIONS,
+    });
+    throw new Error(formatOwnershipPreflightBlock("ownership preflight blocked", blocks, explanation));
   }
   if (retiredManagedRegions.length > 0) {
     assertOrphanedGentleAiPersonaEvidence(prepared.prepared.evidence, prepared.prepared.claims, sourcePath);

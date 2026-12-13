@@ -3,6 +3,11 @@ import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { parse as parseYAML } from "yaml";
 import { BLOCK_END, BLOCK_START, resolveUserPath, type RuntimePaths, type TargetSpec } from "../../bin/runtime";
 import { renderManagedMarkdown } from "../adapters/markdown-managed-block";
+import {
+  checkGentleAiWriteBlocker,
+  type GentleAiCompatibilityCheckOptions,
+  type GentleAiVersionObservation,
+} from "../adapters/local-manager-ownership-evidence";
 import { wrapAdoptedBlock } from "./adopt-existing";
 import { assertMarkerFreePayload, inspectManagedRegionBytes } from "../domain/managed-regions";
 import { parseProfileManifest } from "../domain/profile";
@@ -19,16 +24,25 @@ export interface TargetStatus {
   destination: string | null;
   syncState: SyncState;
   warnings: string[];
+  writeBlockedReason?: string;
   nextAction: string;
 }
 
 type ReadSource = typeof snapshotRegular;
 type Source = Awaited<ReturnType<ReadSource>> & { parentIdentity: string };
 
-/** Observation only: no bootstrap, registration, preview or manager discovery. */
-export async function observeDeploymentStatus(paths: RuntimePaths, read: ReadSource = snapshotRegular) {
+/** Observation only: no bootstrap, registration, preview or binary execution. */
+export async function observeDeploymentStatus(
+  paths: RuntimePaths,
+  read: ReadSource = snapshotRegular,
+  compatibility?: GentleAiCompatibilityCheckOptions,
+) {
   const targets: TargetStatus[] = [];
   const warnings: string[] = [];
+  let gentleAiObservation: Promise<GentleAiVersionObservation> | undefined;
+  const cachedCompatibility = compatibility
+    ? { ...compatibility, observeGentleAi: () => gentleAiObservation ??= compatibility.observeGentleAi() }
+    : undefined;
   let entries: string[];
   try {
     const info = await lstat(paths.installedTargetsDir);
@@ -114,8 +128,19 @@ export async function observeDeploymentStatus(paths: RuntimePaths, read: ReadSou
       }
       status.syncState = state;
       status.warnings.push(...graph.warnings);
-      status.nextAction = state === "in-sync" ? "No own-region change observed; this does not prove agent behavior or write permission."
-        : "Inspect the bound profile and live own region before considering a separate deployment preview.";
+      const blocker = cachedCompatibility && status.enabled === true && status.destination
+        ? await checkGentleAiWriteBlocker(cachedCompatibility, status.destination, status.destination)
+        : undefined;
+      if (blocker) {
+        status.writeBlockedReason = blocker.reason;
+        status.warnings.push(`writes blocked: ${blocker.reason}`);
+        status.nextAction = state === "in-sync"
+          ? "Own region is currently in-sync, but writes are blocked by gentle-ai ownership preflight; resolve the warning before previewing changes."
+          : "Resolve the gentle-ai compatibility warning before previewing or applying changes.";
+      } else {
+        status.nextAction = state === "in-sync" ? "No own-region change observed; this does not prove agent behavior or write permission."
+          : "Inspect the bound profile and live own region before considering a separate deployment preview.";
+      }
     } catch (error) { status.warnings.push(message(error)); }
   }
   return { runtimeHome: paths.runtimeHome, scope: "gentlesmith-owned-region", targets, warnings };

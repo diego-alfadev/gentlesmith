@@ -7,7 +7,6 @@ import { LOAD_MAP_AGENTS } from "../src/application/load-map";
 import { buildAudit, type AuditEntry, type AuditAgent, type AuditFinding, type AuditResult } from "../src/application/audit";
 import {
   MAX_ADVISE_DUPLICATES,
-  resolveAuditAdviceSelection,
   runAuditAdvice,
   sanitizeAdviceText,
   type AuditAdviceEvidence,
@@ -17,7 +16,6 @@ import { ENGINE_IDS, type EngineId } from "../src/application/generation-engine"
 import {
   createCliGenerationEngine,
   isEngineId,
-  listCliGenerationEngines,
 } from "../src/adapters/cli-generation-engine";
 import { loadEngineProfile } from "../src/adapters/file-engine-profile-store";
 import type { DuplicateGroup, SectionDuplicate } from "../src/domain/duplicates";
@@ -115,21 +113,13 @@ export async function runAudit(args = process.argv.slice(3)): Promise<void> {
     } catch (error) {
       if (!explicitEngine || !explicitModel) throw error;
     }
-    const availableEngines = listCliGenerationEngines()
-      .filter((engine) => engine.available)
-      .map((engine) => engine.id);
-    const selection = resolveAuditAdviceSelection({
+    const { advice, evidence } = await runAuditAdvice(result, {
       explicitEngine,
       explicitModel,
       profile,
-      availableEngines,
-    });
-    const engine = createCliGenerationEngine(selection.engine);
-    const { advice, evidence } = await runAuditAdvice(result, engine, {
-      model: selection.model,
+      getEngine: createCliGenerationEngine,
       timeoutMs,
       homeDir: home,
-      selectionSource: selection.source,
     });
     console.log(json ? JSON.stringify({ ...result, advice }, null, 2) : renderAuditAdvice(advice, evidence));
   } catch (error) {
@@ -234,16 +224,36 @@ function renderBlock(block: OwnedBlock): string {
 export function renderAuditAdvice(advice: AuditAdviceResult, evidence?: AuditAdviceEvidence): string {
   const lines = [
     "gentlesmith — audit advice",
-    `Engine: ${advice.engine} (${advice.engineLabel}) · model: ${advice.model}`,
     "Read-only: nothing was written or applied.",
-    formatAdviceRedactions(advice.redactions),
   ];
 
-  if (advice.evidence.duplicatesSent < advice.evidence.duplicatesTotal) {
-    lines.push(
-      `Evidence: ${advice.evidence.duplicatesSent} of ${advice.evidence.duplicatesTotal} duplicate groups sent (capped at ${MAX_ADVISE_DUPLICATES} by repeated tokens).`,
-    );
+  if (advice.calls.length === 0) {
+    lines.push("Engines: none called (no findings or duplicates in audit).");
+    lines.push("", "No actions recommended.");
+    return lines.join("\n");
   }
+
+  for (const call of advice.calls) {
+    const scope = formatCallScope(call.agents, call.acrossAgents);
+    const status = call.error ? ` · failed: ${call.error}` : "";
+    lines.push(`Engine: ${call.engine} (${call.label}) · model: ${call.model} · scope: ${scope}${status}`);
+    for (const fallback of call.fallbacks ?? []) {
+      lines.push(`  Fallback: ${fallback.agent} routed to ${fallback.fallbackEngine} (${fallback.preferredEngine} not on PATH).`);
+    }
+    if (call.duplicatesSent < call.duplicatesTotal) {
+      lines.push(
+        `  Evidence: ${call.duplicatesSent} of ${call.duplicatesTotal} duplicate groups sent (capped at ${MAX_ADVISE_DUPLICATES} per request by repeated tokens).`,
+      );
+    }
+  }
+
+  for (const item of advice.unsent ?? []) {
+    const scope = formatCallScope(item.agents, item.acrossAgents);
+    lines.push(`Not sent: ${scope} (${item.reason})`);
+  }
+
+  lines.push(formatAdviceRedactions(advice.redactions));
+
   if (advice.droppedActions > 0) {
     lines.push(
       `Dropped ${advice.droppedActions} invalid action${advice.droppedActions === 1 ? "" : "s"} (missing text or unknown basis id).`,
@@ -260,12 +270,19 @@ export function renderAuditAdvice(advice: AuditAdviceResult, evidence?: AuditAdv
     const action = advice.actions[index];
     if (index > 0) lines.push("");
     lines.push(`${index + 1}. ${action.title}`);
+    lines.push(`   Proposed by: ${action.engine}`);
     lines.push(`   Do: ${action.do}`);
     lines.push(`   Why: ${action.why}`);
     lines.push(`   Basis: ${action.basis.map((id) => formatBasisRef(id, evidence)).join("; ")}`);
     if (action.note) lines.push(`   ${action.note}`);
   }
   return lines.join("\n");
+}
+
+function formatCallScope(agents: AgentId[], acrossAgents: boolean): string {
+  const parts: string[] = [...agents];
+  if (acrossAgents) parts.push("across-agents");
+  return parts.join(", ") || "none";
 }
 
 function formatAdviceRedactions(redactions: AuditAdviceResult["redactions"]): string {

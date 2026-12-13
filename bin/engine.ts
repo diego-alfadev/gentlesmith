@@ -1,9 +1,14 @@
 #!/usr/bin/env bun
 
 import { input, search, select } from "@inquirer/prompts";
+import type { AgentId } from "../src/domain/load-rules";
 import {
   createEngineProfile,
   ENGINE_POSTURES,
+  ENGINE_PROFILE_AGENTS,
+  isAgentId,
+  removeAgentEngineOverride,
+  setAgentEngineOverride,
   type EnginePosture,
   type EngineProfile,
 } from "../src/application/engine-profile";
@@ -36,9 +41,21 @@ export async function runEngine(args: string[]): Promise<void> {
     return;
   }
   if (command === "clear") {
-    await clearEngineProfile(paths.engineProfileFile);
-    console.log("Gentlesmith assistant configuration cleared.");
-    console.log("Offline operations remain available.");
+    const { agent } = parseClearArgs(args.slice(1));
+    if (!agent) {
+      await clearEngineProfile(paths.engineProfileFile);
+      console.log("Gentlesmith assistant configuration cleared.");
+      console.log("Offline operations remain available.");
+      return;
+    }
+    const existing = await loadEngineProfile(paths.engineProfileFile);
+    if (!existing?.agents?.[agent]) {
+      console.log(`No engine override configured for ${agent}.`);
+      return;
+    }
+    const updated = removeAgentEngineOverride(existing, agent);
+    await saveEngineProfile(paths.engineProfileFile, updated);
+    console.log(`Cleared engine override for ${agent}.`);
     return;
   }
   if (command === "list") {
@@ -49,8 +66,15 @@ export async function runEngine(args: string[]): Promise<void> {
 }
 
 export async function configureEngineProfile(args: string[] = []): Promise<EngineProfile> {
+  const options = parseConfigureArgs(args);
   const paths = resolveRuntimePaths();
-  await ensureRuntimeDirs(paths);
+  const existing = options.agent
+    ? await loadEngineProfile(paths.engineProfileFile)
+    : await loadOptionalEngineProfile(paths.engineProfileFile);
+  if (options.agent && !existing) {
+    throw new Error("No default engine profile is saved. Run `gentlesmith engine configure` first.");
+  }
+
   const available = listCliGenerationEngines().filter((engine) => engine.available);
   if (available.length === 0) {
     throw new Error(
@@ -58,7 +82,7 @@ export async function configureEngineProfile(args: string[] = []): Promise<Engin
     );
   }
 
-  const explicitEngine = readFlag(args, "--engine");
+  const explicitEngine = options.engine;
   if (explicitEngine && !isEngineId(explicitEngine)) {
     throw new Error(`Unknown engine: ${explicitEngine}.`);
   }
@@ -78,7 +102,7 @@ export async function configureEngineProfile(args: string[] = []): Promise<Engin
     throw new Error(`${engine} is not installed or available on PATH.`);
   }
 
-  const explicitPosture = readFlag(args, "--posture");
+  const explicitPosture = options.posture;
   if (explicitPosture && !isEnginePosture(explicitPosture)) {
     throw new Error("--posture must be quality, balanced, economical, or custom.");
   }
@@ -98,8 +122,8 @@ export async function configureEngineProfile(args: string[] = []): Promise<Engin
   );
   if (!posture) throw new Error("Non-interactive configuration requires --posture.");
 
-  const explicitModel = readFlag(args, "--model");
-  const model = explicitModel ?? (
+  const explicitModel = options.model?.trim();
+  const model = explicitModel || (
     process.stdin.isTTY ? await chooseModel(engine) : undefined
   );
   if (!model) throw new Error("Non-interactive configuration requires --model.");
@@ -113,7 +137,10 @@ export async function configureEngineProfile(args: string[] = []): Promise<Engin
   }
   console.log("✓ Model connection verified");
 
-  const profile = createEngineProfile({ engine, model, posture });
+  await ensureRuntimeDirs(paths);
+  const profile = options.agent
+    ? setAgentEngineOverride(existing!, options.agent, { engine, model, posture })
+    : createEngineProfile({ engine, model, posture, agents: existing?.agents });
   await saveEngineProfile(paths.engineProfileFile, profile);
   return profile;
 }
@@ -158,7 +185,7 @@ export function renderEngineProfile(profile: EngineProfile | undefined): string 
       "  gentlesmith engine configure",
     ].join("\n");
   }
-  return [
+  const lines = [
     "gentlesmith — assistant",
     `Engine:  ${profile.engine}`,
     `Model:   ${profile.model}`,
@@ -167,7 +194,31 @@ export function renderEngineProfile(profile: EngineProfile | undefined): string 
     profile.risk === "low-confidence"
       ? "Warning: proposals require stronger validation and must remain preview-only."
       : "Assisted operations remain review-first and preview-only.",
-  ].join("\n");
+  ];
+  if (profile.agents && Object.keys(profile.agents).length > 0) {
+    const rows = ENGINE_PROFILE_AGENTS.map((agent) => {
+      const override = profile.agents?.[agent];
+      return {
+        agent,
+        engine: override?.engine ?? profile.engine,
+        model: override?.model ?? profile.model,
+        posture: override?.posture ?? profile.posture,
+        isDefault: !override,
+      };
+    });
+    const agentWidth = Math.max(...rows.map((row) => row.agent.length));
+    const engineWidth = Math.max(...rows.map((row) => row.engine.length));
+    const modelWidth = Math.max(...rows.map((row) => row.model.length));
+    const postureWidth = Math.max(...rows.map((row) => row.posture.length));
+    lines.push("", "Per-agent overrides:");
+    for (const row of rows) {
+      const level = row.isDefault ? `${row.posture.padEnd(postureWidth)}  (default)` : row.posture;
+      lines.push(
+        `  ${row.agent.padEnd(agentWidth)}  ${row.engine.padEnd(engineWidth)}  ${row.model.padEnd(modelWidth)}  ${level}`,
+      );
+    }
+  }
+  return lines.join("\n");
 }
 
 function renderAvailableEngines(): string {
@@ -179,11 +230,71 @@ function renderAvailableEngines(): string {
   ].join("\n");
 }
 
-function readFlag(args: string[], flag: string): string | undefined {
-  const index = args.indexOf(flag);
-  if (index < 0) return undefined;
+async function loadOptionalEngineProfile(path: string): Promise<EngineProfile | undefined> {
+  // Default reconfiguration overwrites an unreadable profile (used by browse.ts recovery).
+  try {
+    return await loadEngineProfile(path);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`Warning: ${message}\nThe saved profile will be replaced, including any per-agent overrides.`);
+    return undefined;
+  }
+}
+
+function parseAgentOption(args: string[], index: number): AgentId {
   const value = args[index + 1];
-  return value && !value.startsWith("-") ? value : undefined;
+  if (!value || value.startsWith("-")) {
+    throw new Error(`Missing value for --agent. Use one of: ${ENGINE_PROFILE_AGENTS.join(", ")}.`);
+  }
+  if (!isAgentId(value)) {
+    throw new Error(`Unknown agent: ${value}. Use one of: ${ENGINE_PROFILE_AGENTS.join(", ")}.`);
+  }
+  return value;
+}
+
+function parseConfigureArgs(args: string[]): {
+  agent?: AgentId;
+  engine?: string;
+  model?: string;
+  posture?: string;
+} {
+  let agent: AgentId | undefined;
+  let engine: string | undefined;
+  let model: string | undefined;
+  let posture: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--agent") {
+      agent = parseAgentOption(args, i);
+      i++;
+    } else if (arg === "--engine" || arg === "--model" || arg === "--posture") {
+      const next = args[i + 1];
+      const value = next && !next.startsWith("-") ? next : undefined;
+      if (value !== undefined) i++;
+      if (arg === "--engine") engine = value;
+      if (arg === "--model") model = value;
+      if (arg === "--posture") posture = value;
+    } else {
+      throw new Error(
+        `Unknown option: ${arg}. Usage: gentlesmith engine configure [--agent <id>] [--engine <engine>] [--model <model>] [--posture <posture>]`,
+      );
+    }
+  }
+  return { agent, engine, model, posture };
+}
+
+function parseClearArgs(args: string[]): { agent?: AgentId } {
+  let agent: AgentId | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--agent") {
+      agent = parseAgentOption(args, i);
+      i++;
+    } else {
+      throw new Error(`Unknown option: ${arg}. Usage: gentlesmith engine clear [--agent <id>]`);
+    }
+  }
+  return { agent };
 }
 
 function isEnginePosture(value: string): value is EnginePosture {

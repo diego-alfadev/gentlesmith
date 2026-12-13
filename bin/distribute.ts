@@ -739,6 +739,7 @@ Recommended flow:
                                                 preview one ownership-safe migration
   gentlesmith coach rollback --transaction <id> preview restoration from a migration backup
   gentlesmith engine configure                choose the agent/model used by assisted operations
+  gentlesmith engine configure --agent <id>   save a different engine/model for one agent
   gentlesmith import [name]                   draft a neutral modular profile
   gentlesmith export --profile <draft>        review/share the profile package
   gentlesmith sync --target <target>          preview a target render
@@ -756,10 +757,13 @@ Primary:
                                 interactively review/apply one target; optional exact undo
                                 requires an interactive terminal (exits 1 otherwise)
   gentlesmith scan               detect importable agent instruction sources
-  gentlesmith audit [--agent <id>] [--json]
+  gentlesmith audit [--agent <id>] [--json] [--advise [--engine <id>] [--model <m>] [--timeout <seconds>]]
                                 read-only: what each agent loads, from where, in what order,
                                 who owns each block, estimated token cost, security findings
-                                and duplicates; secret values print as [REDACTED:<kind>]
+                                and duplicates; secret values print as [REDACTED:<kind>];
+                                --advise routes each agent's redacted evidence to its own
+                                read-only engine (or saved override; OpenCode runs with all
+                                tools denied) and merges up to 5 ranked actions
   gentlesmith coach cleanup      plan source/capability cleanup from scan
   gentlesmith coach cleanup --engines         list supported local engines
   gentlesmith coach assess       compare user intent against detected harness state
@@ -767,6 +771,10 @@ Primary:
   gentlesmith coach migrate      preview/apply one reviewed migration with backup
   gentlesmith coach rollback     preview/apply a verified migration rollback
   gentlesmith engine status      show the configured assistant engine/model
+  gentlesmith engine configure [--agent <id>]
+                                 set the default assistant, or one agent's override
+  gentlesmith engine clear [--agent <id>]
+                                 clear the saved assistant, or one agent's override
   gentlesmith import [name]      create a draft from the safest scanned source
     --ownership-override <claim-id>@<sha256> --override-reason <reason>
                                 explicit audited exception for generated sources

@@ -17,6 +17,7 @@ export interface GenerationOptions {
   timeoutMs?: number;
   model?: string;
   homeDir?: string;
+  denyTools?: boolean;
   onProgress?(progress: GenerationProgress): void;
 }
 

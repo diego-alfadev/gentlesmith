@@ -5,33 +5,127 @@ import type { AgentId } from "../src/domain/load-rules";
 import type { OwnedBlock } from "../src/domain/block-ownership";
 import { LOAD_MAP_AGENTS } from "../src/application/load-map";
 import { buildAudit, type AuditEntry, type AuditAgent, type AuditFinding, type AuditResult } from "../src/application/audit";
+import {
+  MAX_ADVISE_DUPLICATES,
+  runAuditAdvice,
+  sanitizeAdviceText,
+  type AuditAdviceEvidence,
+  type AuditAdviceResult,
+} from "../src/application/audit-advice";
+import { ENGINE_IDS, type EngineId } from "../src/application/generation-engine";
+import {
+  createCliGenerationEngine,
+  isEngineId,
+} from "../src/adapters/cli-generation-engine";
+import { loadEngineProfile } from "../src/adapters/file-engine-profile-store";
 import type { DuplicateGroup, SectionDuplicate } from "../src/domain/duplicates";
 import { BYTES_PER_TOKEN, estimateTokens } from "../src/domain/token-cost";
 import { createNodeLoadMapFs } from "../src/adapters/node-load-map-fs";
+import { resolveRuntimePaths } from "./runtime";
+
+const AUDIT_USAGE = "gentlesmith audit [--agent <id>] [--json] [--advise [--engine <id>] [--model <m>] [--timeout <seconds>]]";
 
 export async function runAudit(args = process.argv.slice(3)): Promise<void> {
   let agents: AgentId[] | undefined;
   let json = false;
+  let advise = false;
+  let explicitEngineRaw: string | undefined;
+  let explicitModel: string | undefined;
+  let timeoutRaw: string | undefined;
+  let hasAdviseOnlyFlag = false;
+
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === "--json") {
       json = true;
+    } else if (arg === "--advise") {
+      advise = true;
     } else if (arg === "--agent") {
       const requested = args[++index];
       if (!requested || !LOAD_MAP_AGENTS.includes(requested as AgentId)) {
         fail(`Unknown agent: ${requested ?? "(missing)"}. Expected one of: ${LOAD_MAP_AGENTS.join(", ")}`);
       }
       agents = [requested as AgentId];
+    } else if (arg === "--engine") {
+      hasAdviseOnlyFlag = true;
+      const value = args[++index];
+      if (!value || value.startsWith("-")) {
+        fail(`Missing value for --engine. Expected one of: ${ENGINE_IDS.join(", ")}`);
+      }
+      explicitEngineRaw = value;
+    } else if (arg === "--model") {
+      hasAdviseOnlyFlag = true;
+      const value = args[++index];
+      if (!value || value.startsWith("-") || !value.trim()) {
+        fail("Missing value for --model.");
+      }
+      explicitModel = value.trim();
+    } else if (arg === "--timeout") {
+      hasAdviseOnlyFlag = true;
+      const value = args[++index];
+      if (!value || value.startsWith("--")) {
+        fail("Missing value for --timeout.");
+      }
+      timeoutRaw = value;
     } else {
-      fail(`Unknown option: ${arg}. Usage: gentlesmith audit [--agent <id>] [--json]`);
+      fail(`Unknown option: ${arg}. Usage: ${AUDIT_USAGE}`);
     }
   }
+
+  if (!advise && hasAdviseOnlyFlag) {
+    fail("Options --engine, --model, and --timeout require --advise.");
+  }
+
+  let explicitEngine: EngineId | undefined;
+  if (explicitEngineRaw !== undefined) {
+    if (!isEngineId(explicitEngineRaw)) {
+      fail(`Unknown engine: ${explicitEngineRaw}. Expected one of: ${ENGINE_IDS.join(", ")}`);
+    }
+    explicitEngine = explicitEngineRaw;
+  }
+
+  let timeoutMs: number | undefined;
+  if (timeoutRaw !== undefined) {
+    const seconds = Number(timeoutRaw);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      fail("--timeout must be a positive number of seconds.");
+    }
+    timeoutMs = seconds * 1000;
+  }
+
+  const home = homedir();
   const result = buildAudit(
-    { home: homedir(), cwd: process.cwd(), env: process.env, platform: process.platform },
+    { home, cwd: process.cwd(), env: process.env, platform: process.platform },
     createNodeLoadMapFs(),
     { agents },
   );
-  console.log(json ? JSON.stringify(result, null, 2) : renderAudit(result));
+
+  if (!advise) {
+    console.log(json ? JSON.stringify(result, null, 2) : renderAudit(result));
+    return;
+  }
+
+  try {
+    const paths = resolveRuntimePaths();
+    let profile;
+    try {
+      profile = await loadEngineProfile(paths.engineProfileFile);
+    } catch (error) {
+      if (!explicitEngine || !explicitModel) throw error;
+    }
+    const { advice, evidence } = await runAuditAdvice(result, {
+      explicitEngine,
+      explicitModel,
+      profile,
+      getEngine: createCliGenerationEngine,
+      timeoutMs,
+      homeDir: home,
+    });
+    console.log(json ? JSON.stringify({ ...result, advice }, null, 2) : renderAuditAdvice(advice, evidence));
+  } catch (error) {
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    fail(sanitizeAdviceText(rawMessage) || "Audit advice failed.");
+  }
 }
 
 function fail(message: string): never {
@@ -125,4 +219,99 @@ function renderBlock(block: OwnedBlock): string {
   const cut = block.cap === "partial" ? "  [cut by cap]" : block.cap === "beyond" ? "  [beyond cap, not loaded]" : "";
   const lines = `L${block.startLine}-${block.endLine}`;
   return `        ${block.owner.padEnd(11)} ${lines.padEnd(11)} ${`${block.bytes} B`.padStart(9)}  ${label}${cut}`.trimEnd();
+}
+
+export function renderAuditAdvice(advice: AuditAdviceResult, evidence?: AuditAdviceEvidence): string {
+  const lines = [
+    "gentlesmith — audit advice",
+    "Read-only: nothing was written or applied.",
+  ];
+
+  if (advice.calls.length === 0) {
+    lines.push("Engines: none called (no findings or duplicates in audit).");
+    lines.push("", "No actions recommended.");
+    return lines.join("\n");
+  }
+
+  for (const call of advice.calls) {
+    const scope = formatCallScope(call.agents, call.acrossAgents);
+    const status = call.error ? ` · failed: ${call.error}` : "";
+    lines.push(`Engine: ${call.engine} (${call.label}) · model: ${call.model} · scope: ${scope}${status}`);
+    for (const fallback of call.fallbacks ?? []) {
+      lines.push(`  Fallback: ${fallback.agent} routed to ${fallback.fallbackEngine} (${fallback.preferredEngine} not on PATH).`);
+    }
+    if (call.duplicatesSent < call.duplicatesTotal) {
+      lines.push(
+        `  Evidence: ${call.duplicatesSent} of ${call.duplicatesTotal} duplicate groups sent (capped at ${MAX_ADVISE_DUPLICATES} per request by repeated tokens).`,
+      );
+    }
+  }
+
+  for (const item of advice.unsent ?? []) {
+    const scope = formatCallScope(item.agents, item.acrossAgents);
+    lines.push(`Not sent: ${scope} (${item.reason})`);
+  }
+
+  lines.push(formatAdviceRedactions(advice.redactions));
+
+  if (advice.droppedActions > 0) {
+    lines.push(
+      `Dropped ${advice.droppedActions} invalid action${advice.droppedActions === 1 ? "" : "s"} (missing text or unknown basis id).`,
+    );
+  }
+
+  lines.push("");
+  if (advice.actions.length === 0) {
+    lines.push("No actions recommended.");
+    return lines.join("\n");
+  }
+
+  for (let index = 0; index < advice.actions.length; index++) {
+    const action = advice.actions[index];
+    if (index > 0) lines.push("");
+    lines.push(`${index + 1}. ${action.title}`);
+    lines.push(`   Proposed by: ${action.engine}`);
+    lines.push(`   Do: ${action.do}`);
+    lines.push(`   Why: ${action.why}`);
+    lines.push(`   Basis: ${action.basis.map((id) => formatBasisRef(id, evidence)).join("; ")}`);
+    if (action.note) lines.push(`   ${action.note}`);
+  }
+  return lines.join("\n");
+}
+
+function formatCallScope(agents: AgentId[], acrossAgents: boolean): string {
+  const parts: string[] = [...agents];
+  if (acrossAgents) parts.push("across-agents");
+  return parts.join(", ") || "none";
+}
+
+function formatAdviceRedactions(redactions: AuditAdviceResult["redactions"]): string {
+  const kinds = Object.entries(redactions.secrets).filter(([, count]) => (count ?? 0) > 0);
+  const secrets = kinds.reduce((sum, [, count]) => sum + (count ?? 0), 0);
+  const detail = secrets > 0 ? ` (${kinds.map(([kind, count]) => `${kind} ${count}`).join(", ")})` : "";
+  const paths = `${redactions.homePaths} home path${redactions.homePaths === 1 ? "" : "s"}`;
+  return `Redacted before sending to the engine: ${secrets} secret value${secrets === 1 ? "" : "s"}${detail} · ${paths}`;
+}
+
+function formatBasisRef(id: string, evidence?: AuditAdviceEvidence): string {
+  const finding = evidence?.findingsById.get(id);
+  if (finding) {
+    const where = finding.line === undefined ? finding.path : `${finding.path}:${finding.line}`;
+    return `${id} (${finding.severity} ${finding.category}, ${finding.agent}, ${sanitizeAdviceText(where)}: ${sanitizeAdviceText(finding.message)})`;
+  }
+  const duplicate = evidence?.duplicatesById.get(id);
+  if (duplicate) {
+    if (duplicate.kind === "section") {
+      const label = duplicate.heading ? `"${sanitizeAdviceText(duplicate.heading)}"` : "(text before the first ## heading)";
+      const tokens = duplicate.repeatedTokens ? `, ≈${duplicate.repeatedTokens} tokens repeated` : "";
+      return `${id} (${duplicate.scope} section, ${duplicate.agents.join("/")}, ${label}${tokens})`;
+    }
+    if (duplicate.kind === "mcp-server") {
+      const names = duplicate.names.map((name) => `"${sanitizeAdviceText(name)}"`).join(", ");
+      return `${id} (${duplicate.scope} mcp ${duplicate.rule}, ${duplicate.agents.join("/")}, ${names})`;
+    }
+    const names = duplicate.names.map((name) => `"${sanitizeAdviceText(name)}"`).join(", ");
+    return `${id} (${duplicate.scope} skill ${duplicate.rule}, ${duplicate.agents.join("/")}, ${names})`;
+  }
+  return id;
 }

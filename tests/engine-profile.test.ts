@@ -1,12 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
 import {
   createEngineProfile,
   engineProfileSummary,
   evaluateAssistedTaskRisk,
+  removeAgentEngineOverride,
   resolveGenerationSelection,
+  setAgentEngineOverride,
 } from "../src/application/engine-profile";
 import {
   clearEngineProfile,
@@ -105,5 +108,134 @@ describe("generation engine profiles", () => {
       review: "standard",
       proposalOnly: false,
     });
+  });
+
+  test("loads a pre-override profile file unchanged without adding an agents key", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gentlesmith-engine-compat-"));
+    const path = join(root, "engine.yaml");
+    try {
+      await Bun.write(path, [
+        "engine: codex",
+        "model: gpt-5.4-mini",
+        "posture: balanced",
+        "risk: standard",
+        "configuredAt: 2026-06-13T00:00:00.000Z",
+        "",
+      ].join("\n"));
+
+      const loaded = await loadEngineProfile(path);
+      expect(loaded).toEqual({
+        engine: "codex",
+        model: "gpt-5.4-mini",
+        posture: "balanced",
+        risk: "standard",
+        configuredAt: "2026-06-13T00:00:00.000Z",
+      });
+      expect("agents" in loaded!).toBe(false);
+
+      const emptyOverrides = createEngineProfile({
+        engine: "codex",
+        model: "gpt-5.4-mini",
+        posture: "balanced",
+        configuredAt: "2026-06-13T00:00:00.000Z",
+        agents: {},
+      });
+      expect("agents" in emptyOverrides).toBe(false);
+      await saveEngineProfile(path, emptyOverrides);
+      const raw = await readFile(path, "utf8");
+      expect(raw).not.toContain("agents:");
+      expect("agents" in parseYaml(raw)).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("stores, validates, and updates per-agent overrides while keeping resolveGenerationSelection strict", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gentlesmith-engine-agents-"));
+    const path = join(root, "engine.yaml");
+    try {
+      const base = createEngineProfile({
+        engine: "codex",
+        model: "gpt-5.4-mini",
+        posture: "balanced",
+        configuredAt: "2026-06-13T00:00:00.000Z",
+      });
+      const withOpenCode = setAgentEngineOverride(base, "opencode", {
+        engine: "opencode",
+        model: " opencode/big-pickle ",
+        posture: "economical",
+      });
+      const withBoth = setAgentEngineOverride(withOpenCode, "claude-code", {
+        engine: "claude",
+        model: "claude-sonnet-4-6",
+        posture: "quality",
+      });
+
+      expect(Object.keys(withBoth.agents!)).toEqual(["claude-code", "opencode"]);
+      expect(withBoth.agents).toEqual({
+        "claude-code": { engine: "claude", model: "claude-sonnet-4-6", posture: "quality" },
+        opencode: { engine: "opencode", model: "opencode/big-pickle", posture: "economical" },
+      });
+
+      await saveEngineProfile(path, withBoth);
+      expect(await loadEngineProfile(path)).toEqual(withBoth);
+
+      // resolveGenerationSelection still refuses an implicit model for another engine
+      expect(() => resolveGenerationSelection({ explicitEngine: "claude", profile: withBoth }))
+        .toThrow("requires an explicit --model");
+
+      expect(() => setAgentEngineOverride(base, "codex", {
+        engine: "codex",
+        model: "   ",
+        posture: "balanced",
+      })).toThrow("explicit model");
+
+      const onlyOpenCode = removeAgentEngineOverride(withBoth, "claude-code");
+      expect(onlyOpenCode.agents).toEqual({
+        opencode: { engine: "opencode", model: "opencode/big-pickle", posture: "economical" },
+      });
+      const noneLeft = removeAgentEngineOverride(onlyOpenCode, "opencode");
+      expect("agents" in noneLeft).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects invalid per-agent override entries with messages naming the file and agent", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gentlesmith-engine-invalid-agents-"));
+    const path = join(root, "engine.yaml");
+    const header = [
+      "engine: codex",
+      "model: gpt-5.4-mini",
+      "posture: balanced",
+      "risk: standard",
+      "configuredAt: 2026-06-13T00:00:00.000Z",
+    ];
+    try {
+      await Bun.write(path, [...header, "agents:", "  cursor:", "    engine: codex", "    model: gpt-5.4", "    posture: balanced", ""].join("\n"));
+      await expect(loadEngineProfile(path)).rejects.toThrow(path);
+      await expect(loadEngineProfile(path)).rejects.toThrow("cursor");
+
+      await Bun.write(path, [...header, "agents:", "  claude-code:", "    engine: unknown-cli", "    model: m", "    posture: balanced", ""].join("\n"));
+      await expect(loadEngineProfile(path)).rejects.toThrow(path);
+      await expect(loadEngineProfile(path)).rejects.toThrow("claude-code");
+
+      await Bun.write(path, [...header, "agents:", "  codex:", "    engine: codex", "    model: '   '", "    posture: balanced", ""].join("\n"));
+      await expect(loadEngineProfile(path)).rejects.toThrow(path);
+      await expect(loadEngineProfile(path)).rejects.toThrow("codex");
+
+      await Bun.write(path, [...header, "agents:", "  codex:", "    engine: codex", "    posture: balanced", ""].join("\n"));
+      await expect(loadEngineProfile(path)).rejects.toThrow(path);
+      await expect(loadEngineProfile(path)).rejects.toThrow("codex");
+
+      await Bun.write(path, [...header, "agents:", "  opencode:", "    engine: opencode", "    model: opencode/big-pickle", "    posture: turbo", ""].join("\n"));
+      await expect(loadEngineProfile(path)).rejects.toThrow(path);
+      await expect(loadEngineProfile(path)).rejects.toThrow("opencode");
+
+      await Bun.write(path, [...header, "agents: []", ""].join("\n"));
+      await expect(loadEngineProfile(path)).rejects.toThrow(path);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

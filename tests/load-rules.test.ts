@@ -4,6 +4,7 @@ import { extractImports, resolveLoadMap, type LoadContext, type LoadMapEntry, ty
 import { CLAUDE_CODE_LOAD_SPEC } from "../src/domain/load-rules/claude-code";
 import { CODEX_LOAD_SPEC } from "../src/domain/load-rules/codex";
 import { OPENCODE_LOAD_SPEC } from "../src/domain/load-rules/opencode";
+import { ANTIGRAVITY_LOAD_SPEC } from "../src/domain/load-rules/antigravity";
 
 function memFs(files: Record<string, string>, dirs: string[] = []): LoadMapFs {
   const dirSet = new Set<string>(["/"]);
@@ -270,8 +271,109 @@ describe("OpenCode load rules", () => {
   });
 });
 
+describe("Antigravity load rules", () => {
+  test("models global rules with trigger frontmatter, global GEMINI.md without @./ expansion, and workspace walk up to repo root", () => {
+    const fs = memFs({
+      [`${HOME}/.gemini/config/rules/01-always.md`]: "---\ntrigger: always_on\n---\nAlways active.",
+      [`${HOME}/.gemini/config/rules/02-plain.md`]: "Plain rule without frontmatter.",
+      [`${HOME}/.gemini/config/rules/03-lazy.md`]: "---\ntrigger: model_decision\n---\nLoaded on model decision.",
+      [`${HOME}/.gemini/GEMINI.md`]: "@./gentle-ai/01-engram-protocol.md\n",
+      [`${HOME}/.gemini/gentle-ai/01-engram-protocol.md`]: "should not be expanded",
+      "/u/me/work/AGENTS.md": "outside repo root",
+      [`${PROJECT}/.git/HEAD`]: "ref",
+      [`${PROJECT}/AGENTS.md`]: "root agents",
+      [`${PROJECT}/GEMINI.md`]: "root gemini",
+      [`${PROJECT}/.agents/rules/project-rule.md`]: "---\ntrigger: always_on\n---\nProject rule.",
+      [`${CWD}/AGENTS.md`]: "cwd agents",
+      [`${CWD}/.agents/rules/lazy-local.md`]: "---\ntrigger: model_decision\n---\nLazy workspace rule.",
+    });
+    const { agents, entries } = resolveLoadMap([ANTIGRAVITY_LOAD_SPEC], fs, ctx());
+    expect(agents[0]).toMatchObject({ id: "antigravity", configHome: `${HOME}/.gemini/config` });
+
+    const rules = entriesFor(entries, "rule").filter((entry) => entry.present);
+    expect(rules.find((entry) => entry.path.endsWith("01-always.md"))).toMatchObject({ status: "loaded", loadTiming: "eager", scope: "user" });
+    expect(rules.find((entry) => entry.path.endsWith("02-plain.md"))).toMatchObject({ status: "loaded", loadTiming: "eager", scope: "user" });
+    expect(rules.find((entry) => entry.path.endsWith("03-lazy.md"))).toMatchObject({ status: "lazy", loadTiming: "lazy_on_file_access", scope: "user" });
+    expect(rules.find((entry) => entry.path.endsWith("project-rule.md"))).toMatchObject({ status: "loaded", loadTiming: "eager", scope: "project" });
+    expect(rules.find((entry) => entry.path.endsWith("lazy-local.md"))).toMatchObject({ status: "lazy", loadTiming: "lazy_on_file_access", scope: "project" });
+
+    expect(loadedPaths(entries, "instructions")).toEqual([
+      `${HOME}/.gemini/GEMINI.md`,
+      `${CWD}/AGENTS.md`,
+      `${PROJECT}/AGENTS.md`,
+      `${PROJECT}/GEMINI.md`,
+    ]);
+    expect(entries.some((entry) => entry.path.endsWith("01-engram-protocol.md"))).toBe(false);
+    expect(entries.some((entry) => entry.path === "/u/me/work/AGENTS.md")).toBe(false);
+  });
+
+  test("discovers settings, MCP, subagents, skills, and enabled plugins while respecting disabled and config.json overrides", () => {
+    const fs = memFs({
+      [`${PROJECT}/.git/HEAD`]: "ref",
+      [`${HOME}/.gemini/config/config.json`]: JSON.stringify({
+        plugins: {
+          "forced-off": { enabled: false },
+          "forced-on": { enabled: true },
+        },
+      }),
+      [`${HOME}/.gemini/config/mcp_config.json`]: JSON.stringify({ mcpServers: { context7: { serverUrl: "https://mcp.context7.com/mcp" } } }),
+      [`${PROJECT}/.agents/mcp_config.json`]: JSON.stringify({ mcpServers: { local: { command: "local-mcp" } } }),
+      [`${HOME}/.gemini/config/agents/reviewer.md`]: "---\nname: reviewer\n---\n",
+      [`${HOME}/.gemini/config/skills/global-skill/SKILL.md`]: "---\nname: global-skill\n---\n",
+      [`${PROJECT}/.agents/skills/repo-skill/SKILL.md`]: "---\nname: repo-skill\n---\n",
+      // Enabled by default
+      [`${HOME}/.gemini/config/plugins/gentle-ai-engram/plugin.json`]: JSON.stringify({ name: "gentle-ai-engram" }),
+      [`${HOME}/.gemini/config/plugins/gentle-ai-engram/hooks.json`]: JSON.stringify({ hooks: {} }),
+      [`${HOME}/.gemini/config/plugins/gentle-ai-engram/mcp_config.json`]: JSON.stringify({ mcpServers: { engram: { command: "engram" } } }),
+      [`${HOME}/.gemini/config/plugins/gentle-ai-engram/skills/mem/SKILL.md`]: "---\nname: mem\n---\n",
+      // Disabled in plugin.json
+      [`${HOME}/.gemini/config/plugins/off-by-manifest/plugin.json`]: JSON.stringify({ name: "off-by-manifest", disabled: true }),
+      [`${HOME}/.gemini/config/plugins/off-by-manifest/mcp_config.json`]: JSON.stringify({ mcpServers: { skipped: { command: "x" } } }),
+      // Disabled in config.json
+      [`${HOME}/.gemini/config/plugins/forced-off/plugin.json`]: JSON.stringify({ name: "forced-off" }),
+      [`${HOME}/.gemini/config/plugins/forced-off/mcp_config.json`]: JSON.stringify({ mcpServers: { skipped2: { command: "y" } } }),
+      // Disabled in plugin.json but re-enabled in config.json
+      [`${HOME}/.gemini/config/plugins/forced-on/plugin.json`]: JSON.stringify({ name: "forced-on", disabled: true }),
+      [`${HOME}/.gemini/config/plugins/forced-on/mcp_config.json`]: JSON.stringify({ mcpServers: { enabledOverride: { command: "z" } } }),
+      // Workspace plugin
+      [`${PROJECT}/.agents/plugins/ws-plug/plugin.json`]: JSON.stringify({ name: "ws-plug" }),
+      [`${PROJECT}/.agents/plugins/ws-plug/hooks.json`]: JSON.stringify({ hooks: {} }),
+      [`${PROJECT}/.agents/plugins/ws-plug/mcp_config.json`]: JSON.stringify({ mcpServers: { wsMcp: { command: "ws" } } }),
+      [`${PROJECT}/.agents/plugins/ws-plug/skills/ws-skill/SKILL.md`]: "---\nname: ws-skill\n---\n",
+    });
+
+    const { entries } = resolveLoadMap([ANTIGRAVITY_LOAD_SPEC], fs, ctx());
+    expect(loadedPaths(entries, "mcp")).toEqual([
+      `${HOME}/.gemini/config/mcp_config.json`,
+      `${HOME}/.gemini/config/plugins/forced-on/mcp_config.json`,
+      `${HOME}/.gemini/config/plugins/gentle-ai-engram/mcp_config.json`,
+      `${PROJECT}/.agents/mcp_config.json`,
+      `${PROJECT}/.agents/plugins/ws-plug/mcp_config.json`,
+    ]);
+    expect(entries.find((entry) => entry.path.endsWith("off-by-manifest/mcp_config.json"))?.status).toBe("skipped");
+    expect(entries.find((entry) => entry.path.endsWith("forced-off/mcp_config.json"))?.status).toBe("skipped");
+    expect(loadedPaths(entries, "settings")).toEqual([
+      `${HOME}/.gemini/config/config.json`,
+      `${HOME}/.gemini/config/plugins/forced-on/plugin.json`,
+      `${HOME}/.gemini/config/plugins/gentle-ai-engram/plugin.json`,
+      `${HOME}/.gemini/config/plugins/gentle-ai-engram/hooks.json`,
+      `${PROJECT}/.agents/plugins/ws-plug/plugin.json`,
+      `${PROJECT}/.agents/plugins/ws-plug/hooks.json`,
+    ]);
+    expect(loadedPaths(entries, "skill")).toEqual([
+      `${HOME}/.gemini/config/skills/global-skill/SKILL.md`,
+      `${HOME}/.gemini/config/plugins/gentle-ai-engram/skills/mem/SKILL.md`,
+      `${PROJECT}/.agents/skills/repo-skill/SKILL.md`,
+      `${PROJECT}/.agents/plugins/ws-plug/skills/ws-skill/SKILL.md`,
+    ]);
+    expect(entriesFor(entries, "subagent").filter((entry) => entry.present)).toEqual([
+      expect.objectContaining({ path: `${HOME}/.gemini/config/agents/reviewer.md`, loadTiming: "metadata_eager_body_lazy", status: "loaded" }),
+    ]);
+  });
+});
+
 test("every rule cites a research source checked 2026-12-06", () => {
-  for (const spec of [CLAUDE_CODE_LOAD_SPEC, CODEX_LOAD_SPEC, OPENCODE_LOAD_SPEC]) {
+  for (const spec of [CLAUDE_CODE_LOAD_SPEC, CODEX_LOAD_SPEC, OPENCODE_LOAD_SPEC, ANTIGRAVITY_LOAD_SPEC]) {
     for (const rule of spec.rules) {
       expect(rule.source.url).toMatch(/^https:\/\//);
       expect(rule.source.checkedAt).toBe("2026-12-06");

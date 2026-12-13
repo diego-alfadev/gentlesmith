@@ -24,6 +24,7 @@ const CODEX_CONFIG = "https://learn.chatgpt.com/docs/config-file/config-referenc
 const CODEX_FULL_ACCESS = "https://github.com/openai/codex/blob/main/codex-rs/utils/approval-presets/src/lib.rs";
 const OPENCODE_TOOLS = "https://opencode.ai/docs/tools/";
 const OPENCODE_MCP = "https://opencode.ai/docs/mcp-servers/";
+export const ANTIGRAVITY_DOCS = "https://antigravity.google/docs/cli/gcli-migration";
 
 const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
 const ACTING_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "WebFetch", "Agent", "Monitor"]);
@@ -69,18 +70,23 @@ export function claudeSettingsFindings(settings: unknown, text: string, context:
     const finding = classifyClaudeAllow(rule);
     if (finding) findings.push({ ...finding, message: redactForDisplay(finding.message, context.homeDir), line: lineOf(text, JSON.stringify(rule)) });
   }
-  if (isRecord(settings.hooks)) {
-    for (const [event, groups] of Object.entries(settings.hooks)) {
-      for (const group of Array.isArray(groups) ? groups : []) {
-        if (!isRecord(group)) continue;
-        const where = redactForDisplay(typeof group.matcher === "string" && group.matcher ? `${event} [${group.matcher}]` : event, context.homeDir);
-        for (const hook of Array.isArray(group.hooks) ? group.hooks : []) {
-          if (!isRecord(hook)) continue;
-          const message = hook.type === "command" && typeof hook.command === "string"
-            ? `hook ${where} runs: ${redactForDisplay(hook.command, context.homeDir)}`
-            : `hook ${where} (${redactForDisplay(String(hook.type ?? "unknown type"), context.homeDir)})`;
-          findings.push({ severity: "info", category: "hook", code: "hook-command", line: lineOf(text, `"${event}"`), message, basis: CLAUDE_HOOKS });
-        }
+  findings.push(...collectHookFindings(settings.hooks, text, context.homeDir, CLAUDE_HOOKS));
+  return findings;
+}
+
+function collectHookFindings(hooks: unknown, text: string, homeDir: string, basis: string): SecurityFinding[] {
+  if (!isRecord(hooks)) return [];
+  const findings: SecurityFinding[] = [];
+  for (const [event, groups] of Object.entries(hooks)) {
+    for (const group of Array.isArray(groups) ? groups : []) {
+      if (!isRecord(group)) continue;
+      const where = redactForDisplay(typeof group.matcher === "string" && group.matcher ? `${event} [${group.matcher}]` : event, homeDir);
+      for (const hook of Array.isArray(group.hooks) ? group.hooks : []) {
+        if (!isRecord(hook)) continue;
+        const message = hook.type === "command" && typeof hook.command === "string"
+          ? `hook ${where} runs: ${redactForDisplay(hook.command, homeDir)}`
+          : `hook ${where} (${redactForDisplay(String(hook.type ?? "unknown type"), homeDir)})`;
+        findings.push({ severity: "info", category: "hook", code: "hook-command", line: lineOf(text, `"${event}"`), message, basis });
       }
     }
   }
@@ -166,6 +172,19 @@ export function opencodeConfigFindings(config: unknown, text: string, context: {
     findings.push(mcpServerFinding(server.name, { command: server.command, url: server.url, env: Object.keys(server.env), headers: Object.keys(server.headers) }, lineOf(text, `"${server.name}"`), OPENCODE_MCP, context.homeDir));
   }
   return findings;
+}
+
+export function antigravityMcpFindings(config: unknown, text: string, context: { homeDir: string }): SecurityFinding[] {
+  const findings: SecurityFinding[] = [];
+  for (const server of mcpServerDefinitions("antigravity", config)) {
+    findings.push(mcpServerFinding(server.name, { command: server.command, url: server.url, env: Object.keys(server.env), headers: Object.keys(server.headers) }, lineOf(text, `"${server.name}"`), ANTIGRAVITY_DOCS, context.homeDir));
+  }
+  return findings;
+}
+
+export function antigravitySettingsFindings(config: unknown, text: string, context: { homeDir: string }): SecurityFinding[] {
+  if (!isRecord(config)) return [];
+  return collectHookFindings(config.hooks, text, context.homeDir, ANTIGRAVITY_DOCS);
 }
 
 function mcpServerFinding(name: string, server: { command?: string[]; url?: string; env: string[]; headers: string[] }, line: number | undefined, basis: string, homeDir: string): SecurityFinding {

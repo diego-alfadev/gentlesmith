@@ -29,6 +29,7 @@ const AGENT_LABELS: Record<AgentId, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   opencode: "OpenCode",
+  antigravity: "Antigravity",
 };
 
 function makeAgent(id: AgentId, overrides: Partial<AuditAgent> = {}): AuditAgent {

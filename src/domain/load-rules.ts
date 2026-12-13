@@ -2,7 +2,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 
 export const RULES_CHECKED_AT = "2026-12-06";
 
-export type AgentId = "claude-code" | "codex" | "opencode";
+export type AgentId = "claude-code" | "codex" | "opencode" | "antigravity";
 export type ArtifactKind = "instructions" | "rule" | "settings" | "mcp" | "skill" | "subagent";
 export type LoadScope = "managed" | "user" | "project" | "project_local" | "directory";
 export type Discovery =
@@ -41,7 +41,8 @@ export interface LoadRule {
   skipEmpty?: boolean;
   fallbackOf?: string[];
   loadTiming: LoadTiming;
-  activation?: "paths_frontmatter";
+  activation?: "paths_frontmatter" | "trigger_frontmatter";
+  pluginEnablement?: { configPath: string };
   imports?: { maxDepth: number };
   subtree?: "lazy" | "ignored";
   merge: MergeKind;
@@ -198,10 +199,13 @@ function resolveRule(spec: AgentLoadSpec, rule: LoadRule, fs: LoadMapFs, context
   for (const dir of dirs) {
     const group: Draft[] = [];
     for (const pattern of rule.pathPatterns) {
-      for (const path of expandGlob(fs, substitute(pattern, { ...vars, DIR: dir ?? "" }))) {
+      const resolvedPattern = substitute(pattern, { ...vars, DIR: dir ?? "" });
+      for (const path of expandGlob(fs, resolvedPattern)) {
         const stat = fs.stat(path);
         if (!stat || stat.kind !== "file") continue;
-        group.push(presentDraft(rule, path, stat, fs));
+        const item = presentDraft(rule, path, stat, fs);
+        if (rule.pluginEnablement) applyPluginEnablement(item, resolvedPattern, rule.pluginEnablement, fs, vars);
+        group.push(item);
       }
     }
     if (rule.perDirSelection === "first_match") selectFirst(spec, rule, group);
@@ -240,7 +244,64 @@ function presentDraft(rule: LoadRule, path: string, stat: LoadMapFsStat, fs: Loa
     entry.loadTiming = "lazy_on_file_access";
     entry.reason = "has paths: frontmatter; loads when a matching file is accessed";
   }
+  if (rule.activation === "trigger_frontmatter" && hasModelDecisionTrigger(fs.readText(path) ?? "")) {
+    entry.status = "lazy";
+    entry.loadTiming = "lazy_on_file_access";
+    entry.reason = "has trigger: model_decision frontmatter; loads when the model selects it";
+  }
   return entry;
+}
+
+export function evaluateAntigravityPluginEnablement(
+  pluginDirName: string,
+  manifest: unknown,
+  config: unknown,
+): { enabled: boolean; reason?: string } {
+  const pluginsConfig = isRecord(config) && isRecord(config.plugins) ? config.plugins : undefined;
+  const pluginOverride = pluginsConfig && isRecord(pluginsConfig[pluginDirName]) ? pluginsConfig[pluginDirName] : undefined;
+  if (pluginOverride?.enabled === false) {
+    return { enabled: false, reason: `plugin "${pluginDirName}" disabled in config.json` };
+  }
+  if (pluginOverride?.enabled === true) {
+    return { enabled: true };
+  }
+  if (isRecord(manifest) && manifest.disabled === true) {
+    return { enabled: false, reason: `plugin "${pluginDirName}" disabled in plugin.json` };
+  }
+  return { enabled: true };
+}
+
+function applyPluginEnablement(
+  item: Draft,
+  resolvedPattern: string,
+  enablement: { configPath: string },
+  fs: LoadMapFs,
+  vars: Record<string, string>,
+): void {
+  const starIndex = resolvedPattern.indexOf("/*");
+  if (starIndex < 0) return;
+  const prefix = `${resolvedPattern.slice(0, starIndex)}/`;
+  if (!item.path.startsWith(prefix)) return;
+  const pluginDirName = item.path.slice(prefix.length).split("/")[0];
+  if (!pluginDirName) return;
+  const pluginDir = join(resolvedPattern.slice(0, starIndex), pluginDirName);
+  const manifest = parseOptionalJson(fs.readText(join(pluginDir, "plugin.json")));
+  const config = parseOptionalJson(fs.readText(substitute(enablement.configPath, vars)));
+  const status = evaluateAntigravityPluginEnablement(pluginDirName, manifest, config);
+  if (!status.enabled && status.reason) markSkipped(item, status.reason);
+}
+
+function parseOptionalJson(text: string | null): unknown {
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function selectFirst(spec: AgentLoadSpec, rule: LoadRule, group: Draft[]): void {
@@ -347,6 +408,11 @@ function globSegment(part: string): RegExp {
 function hasPathsFrontmatter(text: string): boolean {
   const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
   return Boolean(match && /^paths\s*:/m.test(match[1]));
+}
+
+function hasModelDecisionTrigger(text: string): boolean {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+  return Boolean(match && /^trigger\s*:\s*["']?model_decision["']?\s*(?:#.*)?$/m.test(match[1]));
 }
 
 export function extractImports(text: string): string[] {

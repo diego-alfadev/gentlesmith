@@ -24,7 +24,7 @@ describe("buildLoadMap", () => {
     const map = buildLoadMap({ home, cwd: project, env: {}, platform: "linux", systemRoot: root }, createNodeLoadMapFs());
     expect(map.schema).toBe("gentlesmith.load-map/v1");
     expect(map.rulesCheckedAt).toBe("2026-12-06");
-    expect(map.agents.map((agent) => agent.id)).toEqual(["claude-code", "codex", "opencode"]);
+    expect(map.agents.map((agent) => agent.id)).toEqual(["claude-code", "codex", "opencode", "antigravity"]);
     expect(JSON.parse(JSON.stringify(map))).toEqual(map);
     const userClaude = map.entries.find((entry) => entry.agent === "claude-code" && entry.path === join(home, ".claude", "CLAUDE.md"));
     expect(userClaude).toMatchObject({ status: "loaded", resolvedPath: join(root, "shared.md"), sizeBytes: 14 });
@@ -87,5 +87,87 @@ describe("token cost with imports", () => {
     expect(imported?.cost.sessionStartBytes).toBe(70);
     const total = audit.entries.reduce((sum, entry) => sum + entry.cost.sessionStartBytes, 0);
     expect(audit.agents[0].cost.sessionStartBytes).toBe(total);
+  });
+});
+
+describe("Antigravity audit structural findings", () => {
+  test("warns on unexpanded Gemini CLI @./ imports in ~/.gemini/GEMINI.md and host-client symlink gaps", async () => {
+    const { root, home, project } = await tree();
+    const geminiConfig = join(home, ".gemini", "config");
+    await mkdir(join(geminiConfig, "rules"), { recursive: true });
+    await mkdir(join(geminiConfig, "agents"), { recursive: true });
+    await mkdir(join(geminiConfig, "plugins", "gentle-ai-engram"), { recursive: true });
+    await mkdir(join(geminiConfig, "skills", "demo"), { recursive: true });
+    await Bun.write(join(geminiConfig, "rules", "01-engram.md"), "---\ntrigger: always_on\n---\nUse Engram.\n");
+    await Bun.write(join(geminiConfig, "mcp_config.json"), JSON.stringify({ mcpServers: { context7: { serverUrl: "https://mcp.context7.com/mcp" } } }));
+    await Bun.write(join(geminiConfig, "plugins", "gentle-ai-engram", "plugin.json"), JSON.stringify({ name: "gentle-ai-engram" }));
+    await Bun.write(join(geminiConfig, "plugins", "gentle-ai-engram", "mcp_config.json"), JSON.stringify({ mcpServers: { engram: { command: "engram", args: ["mcp"] } } }));
+    await Bun.write(
+      join(home, ".gemini", "GEMINI.md"),
+      "<!-- gentle-ai:gemini-cli-imports -->\n@./gentle-ai/01-engram-protocol.md\n@./gentle-ai/02-orchestrator.md\n<!-- /gentle-ai:gemini-cli-imports -->\n",
+    );
+
+    // Simulate T3 Code provider config symlinking only skills and mcp_config.json (omitting rules, agents, plugins)
+    const providerConfig = join(home, ".t3", "userdata", "providers", "antigravity", "abc123", "config");
+    await mkdir(providerConfig, { recursive: true });
+    await symlink(join(geminiConfig, "skills"), join(providerConfig, "skills"));
+    await symlink(join(geminiConfig, "mcp_config.json"), join(providerConfig, "mcp_config.json"));
+
+    const audit = buildAudit({ home, cwd: project, env: {}, platform: "linux", systemRoot: root }, createNodeLoadMapFs(), { agents: ["antigravity"] });
+
+    const importWarning = audit.findings.find((item) => item.agent === "antigravity" && item.code === "antigravity-unexpanded-gemini-imports");
+    expect(importWarning).toMatchObject({
+      severity: "warning",
+      category: "config",
+      path: join(home, ".gemini", "GEMINI.md"),
+      line: 2,
+    });
+    expect(importWarning?.message).toContain("@./");
+
+    const gapWarning = audit.findings.find((item) => item.agent === "antigravity" && item.code === "antigravity-host-symlink-gap");
+    expect(gapWarning).toMatchObject({
+      severity: "warning",
+      category: "config",
+      path: providerConfig,
+    });
+    expect(gapWarning?.message).toContain("rules");
+    expect(gapWarning?.message).toContain("agents");
+    expect(gapWarning?.message).toContain("plugins");
+
+    const mcpFindings = audit.findings.filter((item) => item.agent === "antigravity" && item.code === "mcp-server");
+    expect(mcpFindings.map((item) => item.message)).toEqual(expect.arrayContaining([
+      expect.stringContaining('"context7"'),
+      expect.stringContaining('"engram"'),
+    ]));
+  });
+
+  test("does not emit symlink gap warning when all global dirs are linked or host provider dir is absent", async () => {
+    const { root, home, project } = await tree();
+    const geminiConfig = join(home, ".gemini", "config");
+    await mkdir(join(geminiConfig, "rules"), { recursive: true });
+    await mkdir(join(geminiConfig, "skills"), { recursive: true });
+    await Bun.write(join(geminiConfig, "rules", "01.md"), "rule\n");
+
+    const withoutHost = buildAudit({ home, cwd: project, env: {}, platform: "linux", systemRoot: root }, createNodeLoadMapFs(), { agents: ["antigravity"] });
+    expect(withoutHost.findings.filter((item) => item.code === "antigravity-host-symlink-gap")).toEqual([]);
+
+    const providerConfig = join(home, ".t3", "userdata", "providers", "antigravity", "full", "config");
+    await mkdir(providerConfig, { recursive: true });
+    await symlink(join(geminiConfig, "skills"), join(providerConfig, "skills"));
+    await symlink(join(geminiConfig, "rules"), join(providerConfig, "rules"));
+
+    const withFullLinks = buildAudit({ home, cwd: project, env: {}, platform: "linux", systemRoot: root }, createNodeLoadMapFs(), { agents: ["antigravity"] });
+    expect(withFullLinks.findings.filter((item) => item.code === "antigravity-host-symlink-gap")).toEqual([]);
+  });
+
+  test("ignores Antigravity @[label](path) references and fenced @./ examples in ~/.gemini/GEMINI.md", async () => {
+    const { root, home, project } = await tree();
+    await mkdir(join(home, ".gemini"), { recursive: true });
+    await Bun.write(
+      join(home, ".gemini", "GEMINI.md"),
+      "Use @[engram](~/.gemini/config/rules/engram.md)\n```\n@./example-in-fence.md\n```\nInline `@./example-in-span.md`.\n",
+    );
+    const audit = buildAudit({ home, cwd: project, env: {}, platform: "linux", systemRoot: root }, createNodeLoadMapFs(), { agents: ["antigravity"] });
+    expect(audit.findings.filter((item) => item.code === "antigravity-unexpanded-gemini-imports")).toEqual([]);
   });
 });

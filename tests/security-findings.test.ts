@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  antigravityMcpFindings,
+  antigravitySettingsFindings,
   claudeMcpFindings,
   claudeSettingsFindings,
   codexConfigFindings,
@@ -203,5 +205,41 @@ describe("opencodeConfigFindings", () => {
     expect(opencodeConfigFindings(v2, "", { homeDir: HOME }).map((item) => item.message)).toEqual([
       'MCP server "ctx" connects to https://mcp.example.com/mcp (headers: KEY)',
     ]);
+  });
+});
+
+describe("antigravity findings", () => {
+  test("antigravityMcpFindings lists stdio and serverUrl/url servers with secrets and home redacted", () => {
+    const config = {
+      mcpServers: {
+        engram: { command: `${HOME}/bin/engram`, args: ["mcp", "--token", TOKEN], env: { ENGRAM_TOKEN: TOKEN } },
+        context7: { serverUrl: "https://mcp.context7.com/mcp", headers: { Authorization: `Bearer ${TOKEN}` } },
+        off: { command: "nope", disabled: true },
+      },
+    };
+    const text = json(config);
+    const findings = antigravityMcpFindings(config, text, { homeDir: HOME });
+    expect(codes(findings)).toEqual([["info", "mcp-server"], ["info", "mcp-server"]]);
+    const out = JSON.stringify(findings);
+    expect(out).toContain("~/bin/engram mcp --token [REDACTED:github-token]");
+    expect(out).toContain("ENGRAM_TOKEN");
+    expect(out).toContain("https://mcp.context7.com/mcp");
+    expect(out).toContain("Authorization");
+    expect(out).not.toContain(TOKEN);
+    expect(out).not.toContain('"off"');
+  });
+
+  test("antigravitySettingsFindings lists plugin hook commands with secrets and home redacted", () => {
+    const hooksConfig = {
+      hooks: {
+        SessionStart: [{ matcher: "", hooks: [{ type: "command", command: `${HOME}/bin/hook --token ${TOKEN}` }] }],
+      },
+    };
+    const findings = antigravitySettingsFindings(hooksConfig, json(hooksConfig), { homeDir: HOME });
+    expect(codes(findings)).toEqual([["info", "hook-command"]]);
+    expect(findings[0]!.message).toContain("SessionStart");
+    expect(findings[0]!.message).toContain("~/bin/hook");
+    expect(findings[0]!.message).not.toContain(TOKEN);
+    expect(antigravitySettingsFindings({ plugins: {} }, "{}", { homeDir: HOME })).toEqual([]);
   });
 });

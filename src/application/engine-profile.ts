@@ -2,7 +2,7 @@ import type { AgentId } from "../domain/load-rules";
 import type { EngineId } from "./generation-engine";
 
 export const ENGINE_POSTURES = ["quality", "balanced", "economical", "custom"] as const;
-export const ENGINE_PROFILE_AGENTS = ["claude-code", "codex", "opencode"] as const satisfies readonly AgentId[];
+export const ENGINE_PROFILE_AGENTS = ["claude-code", "codex", "opencode", "antigravity"] as const satisfies readonly AgentId[];
 
 export type EnginePosture = (typeof ENGINE_POSTURES)[number];
 export type EngineRisk = "standard" | "low-confidence";

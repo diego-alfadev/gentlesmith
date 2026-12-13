@@ -9,6 +9,12 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 
+export const OPENCODE_DENY_TOOLS_AGENT = "gentlesmith-advisor";
+const OPENCODE_DENY_TOOLS_AGENT_CONFIG = {
+  mode: "primary",
+  permission: { "*": "deny" },
+} as const;
+
 interface EngineDefinition {
   label: string;
   command: string;
@@ -60,6 +66,7 @@ const ENGINE_DEFINITIONS: Record<EngineId, EngineDefinition> = {
       "run",
       "--format",
       "json",
+      ...(options?.denyTools ? ["--agent", OPENCODE_DENY_TOOLS_AGENT] : []),
       ...(options?.model ? ["--model", options.model] : []),
       prompt,
     ],
@@ -69,6 +76,7 @@ const ENGINE_DEFINITIONS: Record<EngineId, EngineDefinition> = {
 export interface EngineCommand {
   command: string;
   args: string[];
+  env?: Record<string, string | undefined>;
 }
 
 export function isEngineId(value: string): value is EngineId {
@@ -79,12 +87,57 @@ export function buildEngineCommand(
   id: EngineId,
   prompt: string,
   options: GenerationOptions = {},
+  parentEnv: Record<string, string | undefined> = process.env,
 ): EngineCommand {
   const definition = ENGINE_DEFINITIONS[id];
-  return {
+  const command: EngineCommand = {
     command: definition.command,
     args: definition.args(prompt, options),
   };
+  if (id === "opencode" && options.denyTools) {
+    command.env = {
+      OPENCODE_CONFIG_CONTENT: buildOpenCodeDenyToolsConfig(parentEnv.OPENCODE_CONFIG_CONTENT),
+    };
+  }
+  return command;
+}
+
+function buildOpenCodeDenyToolsConfig(existingRaw: string | undefined): string {
+  if (existingRaw === undefined || existingRaw.trim() === "") {
+    return JSON.stringify({
+      agent: {
+        [OPENCODE_DENY_TOOLS_AGENT]: OPENCODE_DENY_TOOLS_AGENT_CONFIG,
+      },
+    });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(existingRaw);
+  } catch {
+    throw new Error("Existing OPENCODE_CONFIG_CONTENT is not valid JSON; refusing to run OpenCode without tool denial.");
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new Error("Existing OPENCODE_CONFIG_CONTENT must be a JSON object; refusing to run OpenCode without tool denial.");
+  }
+
+  const existingAgents = parsed.agent === undefined ? {} : parsed.agent;
+  if (!isPlainObject(existingAgents)) {
+    throw new Error('Existing OPENCODE_CONFIG_CONTENT has a non-object "agent" field; refusing to run OpenCode without tool denial.');
+  }
+
+  return JSON.stringify({
+    ...parsed,
+    agent: {
+      ...existingAgents,
+      [OPENCODE_DENY_TOOLS_AGENT]: OPENCODE_DENY_TOOLS_AGENT_CONFIG,
+    },
+  });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function createCliGenerationEngine(id: EngineId): GenerationEngine {
@@ -234,22 +287,23 @@ export function parseEngineGeneration(id: EngineId, output: string): EngineGener
 
 async function runEngineCommand(command: EngineCommand, options: GenerationOptions = {}): Promise<string> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const process = Bun.spawn({
+  const child = Bun.spawn({
     cmd: [command.command, ...command.args],
+    ...(command.env ? { env: { ...process.env, ...command.env } } : {}),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
-  const stdoutPromise = new Response(process.stdout).text();
-  const stderrPromise = new Response(process.stderr).text();
+  const stdoutPromise = new Response(child.stdout).text();
+  const stderrPromise = new Response(child.stderr).text();
 
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     const exitCode = await Promise.race([
-      process.exited,
+      child.exited,
       new Promise<never>((_, reject) => {
         timeout = setTimeout(() => {
-          process.kill();
+          child.kill();
           reject(new Error(`${command.command} timed out after ${timeoutMs}ms.`));
         }, timeoutMs);
       }),
